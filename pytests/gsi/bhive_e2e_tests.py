@@ -1569,6 +1569,75 @@ class BhiveVectorIndex(BaseSecondaryIndexingTests):
         self.drop_all_indexes()
 
 
+    def test_deferred_build_mixed_batches(self):
+        """
+        MB-74549 / MB-74831: non-vector indexes in a build batch that also holds vector indexes
+        stayed in Created forever when the build issued after training was refused with
+        "Build Already In Progress" (only the vector indexes were re-queued by the builder).
+
+        Steps:
+        1. Load docs into one collection
+        2. Create num_batches batches of deferred indexes (num_replica=1): batch 1 is all scalar,
+           every other batch has 1 primary + num_vector_per_batch BHIVE indexes
+        3. Issue one BUILD INDEX per batch, build_gap seconds apart; a later BUILD overlaps the
+           previous batch and is refused as transient
+        4. Every index (all replicas) must reach Ready via the background retry, with no manual
+           BUILD
+        """
+        num_batches = self.input.param("num_batches", 3)
+        num_vector_per_batch = self.input.param("num_vector_per_batch", 5)
+        build_gap = self.input.param("build_gap", 0)
+        build_timeout = self.input.param("build_timeout", 900)
+        query_node = self.get_nodes_from_services_map(service_type="n1ql", get_all_nodes=False)
+        buckets = self._create_test_buckets(num_buckets=1)
+        for bucket in buckets:
+            self.prepare_collection_for_indexing(bucket_name=bucket, num_scopes=1, num_collections=1,
+                                                 num_of_docs_per_collection=self.num_of_docs_per_collection,
+                                                 json_template=self.json_template, load_default_coll=False)
+        namespace = self.namespaces[0]
+        keyspace = ".".join(f"`{part}`" for part in namespace.split(':')[-1].split('.'))
+        with_clause = f'"defer_build": true, "num_replica": {self.num_index_replica}'
+        vector_with = (f'{{"dimension": {self.dimension}, "similarity": "L2_SQUARED", '
+                       f'"description": "IVF,SQ8", {with_clause}}}')
+
+        batches = []
+        for batch in range(num_batches):
+            names = []
+            if batch == 0:
+                for i, field in enumerate(["color", "meta().id"]):
+                    name = f"idx_scalar_{batch}_{i}"
+                    self.run_cbq_query(query=f"CREATE INDEX {name} ON {keyspace}({field}) WITH {{{with_clause}}}",
+                                       server=query_node)
+                    names.append(name)
+            else:
+                name = f"idx_primary_{batch}"
+                self.run_cbq_query(query=f"CREATE PRIMARY INDEX {name} ON {keyspace} WITH {{{with_clause}}}",
+                                   server=query_node)
+                names.append(name)
+                for i in range(num_vector_per_batch):
+                    name = f"idx_bhive_{batch}_{i}"
+                    self.run_cbq_query(query=f"CREATE VECTOR INDEX {name} ON {keyspace}(embedding VECTOR) "
+                                             f"WITH {vector_with}", server=query_node)
+                    names.append(name)
+            batches.append(names)
+            self.sleep(build_gap, "Gap between batch creation")
+
+        for batch, names in enumerate(batches):
+            try:
+                self.run_cbq_query(query=f"BUILD INDEX ON {keyspace}({','.join(names)})", server=query_node)
+            except Exception as e:
+                self.log.info(f"Transient build error for batch {batch}, expecting background retry: {e}")
+            self.sleep(build_gap, "Gap between BUILD statements")
+
+        self.wait_until_indexes_online(timeout=build_timeout)
+        stuck = {}
+        for index_info in RestConnection(self.master).get_index_status().values():
+            for index_name, index_state in index_info.items():
+                if index_state["status"] != "Ready":
+                    stuck[index_name] = index_state["status"]
+        if stuck:
+            self.fail(f"Indexes not built by background retry within {build_timeout}s: {stuck}")
+
     def test_bhive_meta_id_predicate_with_fetch(self):
         """
         MB-74638: Hyperscale (BHIVE) ANN query returned 0 rows (status success) when it had a
