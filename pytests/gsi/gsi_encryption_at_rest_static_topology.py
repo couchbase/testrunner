@@ -7189,6 +7189,349 @@ class GSIEncryptionAtRestStaticTopology(GSIEncryptionAtRestBase, BaseSecondaryIn
         self.log.info("TEST PASSED: test_gsi_log_encryption_files_encrypted")
         self.log.info("=" * 80)
 
+    def test_gsi_log_encryption_stats_persist_concurrent_key_drop(self):
+        """
+        MB-74929/MB-74842: the indexer stats persister (PersistStats) and the
+        log-key drop handler (handleEncryptionDropKey) both rewrote the persisted
+        stats file (@2i/indexstats/stats) and its encryption context with no lock
+        between them, so a log-key drop landing mid-persist could report success
+        while the file was left on the dropped key (or plaintext) or corrupted,
+        or fail a rename with ENOENT. Fixed upstream with a mutex.
+
+        Log-key drops reach the indexer only after dropEncryptionAtRestDeks/log
+        (disable/enable alone only updates the active key), and ns_server starts
+        at most one log-key drop per node every 30s, so every disable and enable is
+        followed by dropEncryptionAtRestDeks/log and a wait for that drop to complete
+        on every index node (EncryptionMgr:trackDropKeys complete), until each node
+        completed min_log_key_drops drops. stats_persistence_interval=1 (applied in
+        setUp, which restarts the indexers) keeps the persister writing every second
+        while the drops rewrite the file.
+
+        indexer.log rotates on every log-key change and keeps 10 files, so lines
+        from early rounds are gone by the end of the test: drops are counted from
+        just before each drop, and errors are checked after every round.
+
+        This cannot force the exact goroutine interleaving the way the upstream
+        Go unit tests do (stats_manager_persist_test.go), and the persister rewrites
+        the file with the current key every interval, so a wrong header does not
+        last. The signals are stats-persist/key-drop errors in the indexer logs,
+        the persisted stats file moving to a new in-use log key, and the persisted
+        stats reading back after a restart.
+
+        Steps:
+        1.  Verify prerequisites (index nodes, log encryption enabled)
+        2.  Set indexer snapshot settings
+        3.  Create bucket, load docs, create indexes, wait Ready
+        4.  Baseline scans; check indexer.log is readable; validate indexer_stats.log
+            and the persisted stats file against the in-use log keys
+        5.  Start background mutation workload
+        6.  Disable -> drop log DEKs -> enable -> drop log DEKs, waiting for each drop
+            to complete on every index node, for min_log_key_drops/2 rounds; no
+            stats-persist/key-drop errors in indexer logs after each round
+        7.  Stop workload
+        8.  Persisted stats on a new in-use log key, indexer_stats.log on an in-use log key
+        9.  No stats-persist/key-drop errors in indexer logs since the last round
+        10. Scans on existing indexes
+        11. Rolling restart with read-back validation; no errors since STEP 9
+        """
+        MIN_LOG_KEY_DROPS = self.input.param("min_log_key_drops", 10)
+        DROP_WAIT_TIMEOUT = self.input.param("drop_wait_timeout", 300)
+        LOG_DROP_COMPLETE_PATTERN = r"EncryptionMgr:trackDropKeys complete for keydatatype:\[\{t: log\}\]"
+        STATS_ERROR_LOG_PATTERNS = (
+            "StatsManager::handleEncryptionDropKey persistedStats error",
+            "StatsManager::handleEncryptionDropKey reencryptStatsLogFiles",
+            "StatsManager::handleEncryptionDropKey decryptStatsLogFiles",
+            "Error persisting stats",
+            "Encountered panic while running stats persister",
+            "Encountered error while reading persisted stats",
+        )
+        self.log.info("=" * 80)
+        self.log.info("STARTING TEST: test_gsi_log_encryption_stats_persist_concurrent_key_drop")
+        self.log.info(f"stats_persistence_interval={self.stats_persistence_interval}s, "
+                      f"min_log_key_drops={MIN_LOG_KEY_DROPS}")
+        self.log.info("=" * 80)
+
+        # ========== STEP 1: Verify prerequisites ==========
+        try:
+            self.log.info("[STEP 1] Verifying index nodes and log-encryption setup...")
+            index_nodes = self.get_nodes_from_services_map(service_type="index", get_all_nodes=True)
+            self.assertGreaterEqual(len(index_nodes), 2,
+                f"Need at least 2 index nodes, found {len(index_nodes)}")
+            if not getattr(self, "enable_log_encryption_at_rest", False):
+                self.skipTest("Log encryption at rest not enabled. "
+                              "Set enable_log_encryption_at_rest=True")
+            self.log.info(
+                f"[STEP 1] PASSED - {len(index_nodes)} index nodes, "
+                f"log_encryption_at_rest_id={self.log_encryption_at_rest_id}"
+            )
+        except Exception as e:
+            self.log.error(f"[STEP 1] FAILED: {str(e)}")
+            raise
+
+        # ========== STEP 2: Snapshot settings ==========
+        try:
+            self.set_indexer_snapshot_settings(index_nodes)
+            self.log.info("[STEP 2] PASSED")
+        except Exception as e:
+            self.log.error(f"[STEP 2] FAILED: {str(e)}")
+            raise
+
+        # ========== STEP 3: Create bucket, load docs, create indexes ==========
+        bucket_name = self.test_bucket
+        namespace = f"default:{bucket_name}._default._default"
+        try:
+            self.log.info(f"[STEP 3] Creating bucket '{bucket_name}' "
+                          f"(encryption={bool(self.enable_encryption_at_rest)})...")
+            self.create_bucket_with_encryption(
+                bucket_name, enable_encryption=bool(self.enable_encryption_at_rest)
+            )
+            gen_create = SDKDataLoader(
+                num_ops=self.num_of_docs_per_collection,
+                percent_create=100, percent_update=0, percent_delete=0,
+                scope="_default", collection="_default",
+                json_template=self.json_template, output=True,
+                username=self.username, password=self.password
+            )
+            tasks = self.data_ops_javasdk_loader_in_batches(
+                sdk_data_loader=gen_create, batch_size=10**4, dataset=self.json_template
+            )
+            for task in tasks:
+                task.result()
+            select_queries = self.create_indexes_on_namespace(
+                namespace, index_nodes, 'log_kdrop_', step_prefix="[STEP 3]",
+                wait_for_ready=True
+            )
+            self.log.info(f"[STEP 3] PASSED - Bucket created, {self.num_of_docs_per_collection} docs loaded")
+        except Exception as e:
+            self.log.error(f"[STEP 3] FAILED: {str(e)}")
+            raise
+
+        stats_files = {node.ip: f"{RestConnection(node).get_index_path()}/@2i/indexstats/stats"
+                       for node in index_nodes}
+
+        def stats_files_problems(baseline_keys=None):
+            """Per node: indexer_stats.log and the persisted stats file against the node's
+            in-use log keys; with baseline_keys, the persisted stats file must be on a
+            different key. Returns (problems, persisted stats key per node)."""
+            problems, stats_keys = {}, {}
+            for node in index_nodes:
+                in_use = self.get_indexer_in_use_key_ids([node], key_type="log")
+                log_result = self.gsi_encryption_helper.verify_gsi_indexer_stats_log_encrypted(
+                    [node], expected_key_id=in_use)[node.ip]
+                encrypted, key_id, details = self.gsi_encryption_helper.get_encryption_header_key_id(
+                    node, stats_files[node.ip])
+                stats_keys[node.ip] = key_id
+                node_problems = []
+                if log_result.get("status") != "passed":
+                    node_problems.append(f"indexer_stats.log: {log_result}")
+                if not encrypted or key_id not in in_use:
+                    node_problems.append(f"persisted stats key {key_id} not in in-use log keys {in_use} "
+                                         f"({details or 'file missing'})")
+                elif baseline_keys and key_id == baseline_keys[node.ip]:
+                    node_problems.append(f"persisted stats still on the STEP 4 key {key_id}")
+                if node_problems:
+                    problems[node.ip] = node_problems
+            return problems, stats_keys
+
+        def wait_for_stats_files(label, baseline_keys=None, timeout=120):
+            # The persisted stats file is rewritten every second, so a read can land
+            # between the write and the rename; poll instead of reading once.
+            deadline = time.time() + timeout
+            while True:
+                problems, stats_keys = stats_files_problems(baseline_keys)
+                if not problems or time.time() > deadline:
+                    break
+                self.sleep(10, f"{label} Waiting for stats files: {problems}")
+            if problems:
+                raise AssertionError(f"{label} stats file validation failed: {problems}")
+            return stats_keys
+
+        # ========== STEP 4: Baseline scans + indexer.log readable + stats files ==========
+        try:
+            self.log.info("[STEP 4] Running baseline scans and stats file validation...")
+            self.run_scan_validation(select_queries, validate_item_count=True)
+            # Indexer-log counts below only include lines logged from here on
+            since = {node.ip: self._node_now(node) for node in index_nodes}
+            # The persister logs every write, so no such line means indexer.log cannot be
+            # read (and every count below would be 0)
+            unreadable = list(index_nodes)
+            deadline = time.time() + 60
+            while True:
+                unreadable = [node for node in unreadable if not self._indexer_log_count(
+                    node, "FlatFileStatsPersister::PersistStats", since=since[node.ip])]
+                if not unreadable or time.time() > deadline:
+                    break
+                self.sleep(10, "[STEP 4] Waiting for stats persister lines in indexer.log")
+            if unreadable:
+                raise AssertionError(f"No FlatFileStatsPersister::PersistStats lines in indexer.log on "
+                                     f"{[node.ip for node in unreadable]}; indexer.log cannot be read")
+            baseline_stats_keys = wait_for_stats_files("[STEP 4]")
+            self.log.info(f"[STEP 4] PASSED - persisted stats keys: {baseline_stats_keys}")
+        except Exception as e:
+            self.log.error(f"[STEP 4] FAILED: {str(e)}")
+            raise
+
+        def drop_log_deks_and_wait(label):
+            # Count only lines logged since just before this drop: a running count since
+            # STEP 4 stops growing once rotation drops old lines. The node time has
+            # one-second resolution, so a line of the previous drop can fall in that second.
+            start = {node.ip: self._node_now(node) for node in index_nodes}
+            before = {node.ip: self._indexer_log_count(node, LOG_DROP_COMPLETE_PATTERN, since=start[node.ip])
+                      for node in index_nodes}
+            status, response = self.rest.trigger_log_reencryption()
+            if not status:
+                self.log.warning(f"{label} dropEncryptionAtRestDeks/log failed: {response}")
+            pending = list(index_nodes)
+            deadline = time.time() + DROP_WAIT_TIMEOUT
+            while True:
+                pending = [node for node in pending if self._indexer_log_count(
+                    node, LOG_DROP_COMPLETE_PATTERN, since=start[node.ip]) <= before[node.ip]]
+                if not pending:
+                    return
+                if time.time() > deadline:
+                    raise AssertionError(
+                        f"{label} race not exercised: no log-key drop completed on "
+                        f"{[node.ip for node in pending]} within {DROP_WAIT_TIMEOUT}s of "
+                        f"dropEncryptionAtRestDeks/log (since {start})")
+                self.sleep(10, f"{label} Waiting for a log-key drop to complete on "
+                               f"{[node.ip for node in pending]}")
+
+        errors_since = dict(since)
+
+        def assert_no_stats_errors(label):
+            # Checked in windows: lines from early rounds are rotated away by the end
+            now = {node.ip: self._node_now(node) for node in index_nodes}
+            counts = {node.ip: self._indexer_log_count(node, "|".join(STATS_ERROR_LOG_PATTERNS),
+                                                       since=errors_since[node.ip])
+                      for node in index_nodes}
+            if any(counts.values()):
+                new_errors = {}
+                for pattern in STATS_ERROR_LOG_PATTERNS:
+                    count = sum(self._indexer_log_count(node, pattern, since=errors_since[node.ip])
+                                for node in index_nodes)
+                    if count:
+                        new_errors[pattern] = count
+                self.fail(f"{label} stats-persist/key-drop errors in indexer logs since "
+                          f"{errors_since}: per node {counts}, per pattern {new_errors}")
+            errors_since.update(now)
+
+        # ========== STEP 5: Start background mutation workload ==========
+        stop_event = threading.Event()
+
+        def run_mutations():
+            while not stop_event.is_set():
+                gen_update = SDKDataLoader(
+                    num_ops=self.mutation_ops_rate,
+                    percent_create=0, percent_update=100, percent_delete=0,
+                    scope="_default", collection="_default",
+                    json_template=self.json_template, output=True,
+                    username=self.username, password=self.password
+                )
+                try:
+                    tasks = self.data_ops_javasdk_loader_in_batches(
+                        sdk_data_loader=gen_update,
+                        batch_size=self.mutation_ops_rate,
+                        dataset=self.json_template
+                    )
+                    for task in tasks:
+                        task.result()
+                except Exception as ex:
+                    self.log.warning(f"[STEP 5] Mutation batch error (non-fatal): {ex}")
+
+        mutation_thread = threading.Thread(target=run_mutations, name="mutation_workload", daemon=True)
+        try:
+            self.log.info(f"[STEP 5] Starting background mutation workload ({self.mutation_ops_rate} ops)...")
+            mutation_thread.start()
+            self.log.info("[STEP 5] PASSED - Background mutation workload started")
+        except Exception as e:
+            stop_event.set()
+            self.log.error(f"[STEP 5] FAILED: {str(e)}")
+            raise
+
+        # ========== STEP 6: Disable/enable log encryption, dropping log DEKs each time ==========
+        try:
+            # Each round drops the log DEKs twice
+            rounds = (MIN_LOG_KEY_DROPS + 1) // 2
+            self.log.info(f"[STEP 6] Disabling/enabling log encryption with log DEK drops, {rounds} rounds "
+                          f"({2 * rounds} log-key drops per index node)...")
+            for round_num in range(1, rounds + 1):
+                round_start = time.time()
+                status, response = self.rest.disable_log_encryption()
+                if not status:
+                    raise Exception(f"[round {round_num}] Failed to disable log encryption: {response}")
+                drop_log_deks_and_wait(f"[STEP 6] round {round_num}/{rounds} (disabled)")
+                status, response = self.rest.configure_log_encryption_at_rest({
+                    "encryptionMethod": "encryptionKey",
+                    "encryptionKeyId": self.log_encryption_at_rest_id
+                })
+                if not status:
+                    raise Exception(f"[round {round_num}] Failed to re-enable log encryption: {response}")
+                drop_log_deks_and_wait(f"[STEP 6] round {round_num}/{rounds} (enabled)")
+                assert_no_stats_errors(f"[STEP 6] round {round_num}/{rounds}")
+                self.log.info(f"[STEP 6] round {round_num}/{rounds} took {time.time() - round_start:.0f}s")
+            self.log.info(f"[STEP 6] PASSED - {rounds} rounds, {2 * rounds} log-key drops completed "
+                          f"on every index node, no stats-persist/key-drop errors")
+        except Exception as e:
+            stop_event.set()
+            self.log.error(f"[STEP 6] FAILED: {str(e)}")
+            raise
+
+        # ========== STEP 7: Stop workload ==========
+        try:
+            self.log.info("[STEP 7] Stopping background mutation workload...")
+            stop_event.set()
+            mutation_thread.join(timeout=30)
+            self.log.info("[STEP 7] PASSED - Mutation workload stopped")
+        except Exception as e:
+            self.log.error(f"[STEP 7] FAILED: {str(e)}")
+            raise
+
+        # ========== STEP 8: Stats files on the new in-use log key ==========
+        try:
+            self.log.info("[STEP 8] Validating indexer_stats.log and the persisted stats file...")
+            stats_keys = wait_for_stats_files("[STEP 8]", baseline_keys=baseline_stats_keys)
+            for node in index_nodes:
+                in_use = self.get_indexer_in_use_key_ids([node], key_type="log")
+                if len(in_use) != 1:
+                    # Old keys leave the in-use list only once their drop completes; not a failure
+                    self.log.warning(f"[STEP 8] {node.ip} reports {len(in_use)} log keys in use: {in_use}")
+            self.log.info(f"[STEP 8] PASSED - persisted stats keys {baseline_stats_keys} -> {stats_keys}")
+        except Exception as e:
+            self.log.error(f"[STEP 8] FAILED: {str(e)}")
+            raise
+
+        # ========== STEP 9: No stats-persist/key-drop errors ==========
+        try:
+            self.log.info("[STEP 9] Checking indexer logs for stats-persist/key-drop errors...")
+            assert_no_stats_errors("[STEP 9]")
+            self.log.info("[STEP 9] PASSED - No stats-persist/key-drop errors in indexer logs")
+        except Exception as e:
+            self.log.error(f"[STEP 9] FAILED: {str(e)}")
+            raise
+
+        # ========== STEP 10: Scans on existing indexes ==========
+        try:
+            self.log.info("[STEP 10] Running scans on existing indexes after the key drops...")
+            self.run_scan_validation(select_queries)
+            self.log.info("[STEP 10] PASSED")
+        except Exception as e:
+            self.log.error(f"[STEP 10] FAILED: {str(e)}")
+            raise
+
+        # ========== STEP 11: Rolling restart with read-back (exercises ReadPersistedStats) ==========
+        try:
+            self.log.info("[STEP 11] Rolling restart of index nodes to read back persisted stats...")
+            self.restart_index_nodes(index_nodes, validate_read_back=True, select_queries=select_queries)
+            assert_no_stats_errors("[STEP 11]")
+            self.log.info("[STEP 11] PASSED - Persisted stats read back after restart")
+        except Exception as e:
+            self.log.error(f"[STEP 11] FAILED: {str(e)}")
+            raise
+
+        self.log.info("=" * 80)
+        self.log.info("TEST PASSED: test_gsi_log_encryption_stats_persist_concurrent_key_drop")
+        self.log.info("=" * 80)
+
     def test_gsi_encryption_at_rest_force_encrypt_existing_files(self):
         """
         Encryption at rest - force re-encryption of existing unencrypted index files.
