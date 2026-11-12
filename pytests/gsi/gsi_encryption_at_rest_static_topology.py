@@ -1701,7 +1701,7 @@ class GSIEncryptionAtRestStaticTopology(GSIEncryptionAtRestBase, BaseSecondaryIn
             self.log.info("[STEP 6] Inducing plasma shard corruption on a randomly chosen index node...")
             corrupt_node = random.choice(index_nodes)
             self.log.info(f"[STEP 6] Chosen node for corruption: {corrupt_node.ip}")
-            backup_log_counts = [self._indexer_log_count(corrupt_node, p) for p in self.CORRUPT_BACKUP_LOG_PATTERNS]
+            recover_fail_count = self._indexer_log_count(corrupt_node, "Fail to recover shard")
             self.corrupt_plasma_metadata(corrupt_node)
             self.log.info(f"[STEP 6] PASSED - Corruption induced on {corrupt_node.ip}")
         except Exception as e:
@@ -1728,7 +1728,8 @@ class GSIEncryptionAtRestStaticTopology(GSIEncryptionAtRestBase, BaseSecondaryIn
             raise
 
         # ========== STEP 8b (MB-69503): no backup of the corrupt partition while encrypted ==========
-        self._assert_corrupt_backup_skipped(corrupt_node, "[STEP 8b] ", backup_log_counts)
+        self.assertFalse(self._existing_corrupt_data_dirs(corrupt_node), f"[STEP 8b] .corruptData exists on {corrupt_node.ip}")
+        self.assertGreater(self._indexer_log_count(corrupt_node, "Fail to recover shard"), recover_fail_count, "[STEP 8b] shard corruption not detected")
 
         # ========== STEP 9: Mutations post-recovery (upsert/delete/update) on both buckets ==========
         upsert_count = 10
@@ -2571,6 +2572,8 @@ class GSIEncryptionAtRestStaticTopology(GSIEncryptionAtRestBase, BaseSecondaryIn
         9. Item count validation
         """
         DEK_ROTATION_INTERVAL_S = self.kek_rotation_interval_seconds
+        # Under DGM a drop can outlast the indexer's retries; ns_server re-drives it
+        self.allowed_encryption_log_patterns = ("trackDropKeys.*retry stopped",)
 
         self.log.info("=" * 80)
         self.log.info("STARTING TEST: test_gsi_encryption_at_rest_dgm_sanity")
@@ -5194,7 +5197,10 @@ class GSIEncryptionAtRestStaticTopology(GSIEncryptionAtRestBase, BaseSecondaryIn
                     )
                     self.log.info(f"[STEP 6 key_op] New key IDs: {new_key_ids[0]}")
                 else:
-                    status, response = self.rest.disable_bucket_encryption(bucket_name)
+                    for _ in range(24):  # rejected while the concurrent flush runs
+                        status, response = self.rest.disable_bucket_encryption(bucket_name)
+                        if status or "flush" not in str(response).lower(): break
+                        time.sleep(5)
                     if not status:
                         raise Exception(f"Failed to disable encryption: {response}")
                     enc_key = self.rest.get_bucket_json(bucket_name).get('encryptionAtRestKeyId', None)
@@ -5807,6 +5813,8 @@ class GSIEncryptionAtRestStaticTopology(GSIEncryptionAtRestBase, BaseSecondaryIn
         # Large indexes can take a while to recover after kill -9; give the key op
         # (and its poll) longer when every indexer is killed at once.
         key_op_timeout = 1500 if kill_first else 600
+        if self.key_op == "rotation":  # 30s DEK rotation can outlast drop retries; ns_server re-drives the drop
+            self.allowed_encryption_log_patterns = ("trackDropKeys.*retry stopped",)
         self.log.info("=" * 80)
         self.log.info("STARTING TEST: test_gsi_encryption_at_rest_indexer_restart_concurrent_key_op")
         self.log.info(f"Test parameters: gsi_type={self.gsi_type}, key_op={self.key_op}")
@@ -5917,6 +5925,9 @@ class GSIEncryptionAtRestStaticTopology(GSIEncryptionAtRestBase, BaseSecondaryIn
                 index_nodes, [], timeout=300, label="[STEP 4] ", key_type="log")
             # Log keys are per node: the KV nodes' projector_stats.log key is not in the indexers' list
             for node in self.get_nodes_from_services_map(service_type="kv", get_all_nodes=True):
+                shell = RemoteMachineShellConnection(node)  # rotated files from earlier tests on deleted keys can't re-encrypt
+                shell.execute_command(f"rm -f {self.gsi_encryption_helper.get_log_path(node)}/projector_stats.log.*")
+                shell.disconnect()
                 projector_baseline_key_ids |= self._stats_log_key_ids(node, "projector_stats.log")
             self.assertTrue(projector_baseline_key_ids, "[STEP 4] No encrypted projector_stats.log on the KV nodes")
 
@@ -6849,9 +6860,13 @@ class GSIEncryptionAtRestStaticTopology(GSIEncryptionAtRestBase, BaseSecondaryIn
             username=self.username,
             password=self.password,
         )
-        tasks = self.data_ops_javasdk_loader_in_batches(
-            sdk_data_loader=gen, batch_size=10**4, dataset=self.json_template
-        )
+        if self.json_template == "MSMARCOSiftEmbeddingProduct":  # java client has no template for this dataset
+            tasks = [self.cluster.async_load_gen_docs(self.master, bucket=bucket_name, generator=gen,
+                                                      pause_secs=1, timeout_secs=300, use_magma_loader=True)]
+        else:
+            tasks = self.data_ops_javasdk_loader_in_batches(
+                sdk_data_loader=gen, batch_size=10**4, dataset=self.json_template
+            )
         for task in tasks:
             task.result()
         query_definitions = self.gsi_util_obj.get_index_definition_list(
@@ -8021,13 +8036,21 @@ class GSIEncryptionAtRestStaticTopology(GSIEncryptionAtRestBase, BaseSecondaryIn
         self.log.warning(f"Log files not confirmed plaintext {timeout}s after disabling log encryption: "
                          f"still encrypted={encrypted}, missing={missing}")
 
-    def _validate_metadata_repo(self, index_nodes, key_ids, label):
+    def _validate_metadata_repo(self, index_nodes, key_ids, label, timeout=300):
         """Fail if any node's metadata_repo_v2 files don't carry one of key_ids. Every
-        index node hosts the metadata store, so "skipped" (no files found) fails too."""
-        results = self.gsi_encryption_helper.verify_gsi_metadata_repo_encrypted(
-            index_nodes, expected_key_id=key_ids
-        )
-        failed = {ip: r for ip, r in results.items() if r.get("status") != "passed"}
+        index node hosts the metadata store, so "skipped" (no files found) fails too.
+        Retried up to timeout with the in-use keys re-read: replaced sstables are deleted
+        in the background, and a DEK drop can rotate the key again right after a check."""
+        end_time = time.time() + timeout
+        while True:
+            results = self.gsi_encryption_helper.verify_gsi_metadata_repo_encrypted(
+                index_nodes, expected_key_id=key_ids
+            )
+            failed = {ip: r for ip, r in results.items() if r.get("status") != "passed"}
+            if not failed or time.time() > end_time:
+                break
+            self.sleep(15, f"{label}Waiting for metadata_repo to be on the in-use 'other' keys")
+            key_ids = self.get_indexer_in_use_key_ids(index_nodes, key_type="other")
         if failed:
             raise Exception(f"{label}metadata_repo encryption check FAILED: {failed}")
 
@@ -8084,6 +8107,10 @@ class GSIEncryptionAtRestStaticTopology(GSIEncryptionAtRestBase, BaseSecondaryIn
         # projector_stats.log lives on KV nodes, so it is not required on index nodes
         REQUIRED_LOG_FILES = ("indexer_stats_log", "projector_stats_log", "request_handler_cache",
                               "persisted_stats")
+        kv_nodes = self.get_nodes_from_services_map(service_type="kv", get_all_nodes=True)
+        def validate_log_files():  # log DEKs are per node: projector_stats.log (KV nodes) header-checked
+            self.validate_log_encryption_files_encrypted(index_nodes, require_files=REQUIRED_LOG_FILES, expected_key_id=self.get_indexer_in_use_key_ids(index_nodes, key_type="log"), kv_nodes=[])
+            self.assertFalse(self._projector_stats_log_problems(kv_nodes, []), "projector_stats.log not encrypted")
 
         # STEP 1: bucket, indexes, scans; getIndexStatus populates the request-handler cache
         self.set_indexer_snapshot_settings(index_nodes)
@@ -8095,7 +8122,7 @@ class GSIEncryptionAtRestStaticTopology(GSIEncryptionAtRestBase, BaseSecondaryIn
         # STEP 2: baseline log key and files
         log_keys = self.poll_for_new_indexer_key_ids(index_nodes, [], timeout=300,
                                                      label="[STEP 2] ", key_type="log")
-        self.validate_log_encryption_files_encrypted(index_nodes, require_files=REQUIRED_LOG_FILES, expected_key_id=self.get_indexer_in_use_key_ids(index_nodes, key_type="log"))
+        validate_log_files()
         self.log.info(f"[STEP 2] PASSED - log key(s) in use: {log_keys}")
 
         # STEP 3: drop log DEKs -> re-encryption with a new log key
@@ -8109,7 +8136,7 @@ class GSIEncryptionAtRestStaticTopology(GSIEncryptionAtRestBase, BaseSecondaryIn
         except Exception as ex:
             # Old keys may legitimately linger; record it but don't fail the test.
             self.log.warning(f"[STEP 3] Old log keys still in use after DEK drop: {ex}")
-        self.validate_log_encryption_files_encrypted(index_nodes, require_files=REQUIRED_LOG_FILES, expected_key_id=self.get_indexer_in_use_key_ids(index_nodes, key_type="log"))
+        validate_log_files()
         self.log.info(f"[STEP 3] PASSED - log files re-encrypted with {new_log_keys}")
 
         # STEP 4: restart -> read path (persisted stats file is encrypted with the log key)
@@ -8124,7 +8151,7 @@ class GSIEncryptionAtRestStaticTopology(GSIEncryptionAtRestBase, BaseSecondaryIn
         changed = {ip: diff for ip, diff in changed.items() if diff}
         self.assertFalse(changed, f"[STEP 4] Persisted stats not restored after restart (before, after): {changed}")
         self.sleep(flush_wait, "[STEP 4] Waiting for the reopened stats log to be written")
-        self.validate_log_encryption_files_encrypted(index_nodes, require_files=REQUIRED_LOG_FILES, expected_key_id=self.get_indexer_in_use_key_ids(index_nodes, key_type="log"))
+        validate_log_files()
         self.run_scan_validation(select_queries)
         self.log.info("[STEP 4] PASSED - log-encrypted files readable and still encrypted after restart")
 
@@ -8156,11 +8183,11 @@ class GSIEncryptionAtRestStaticTopology(GSIEncryptionAtRestBase, BaseSecondaryIn
                                                            label="[STEP 6] ", key_type="log")
         self._populate_request_handler_cache(index_nodes)
         self.sleep(flush_wait, "[STEP 6] Waiting for log files to be written under the new key")
-        self.validate_log_encryption_files_encrypted(index_nodes, require_files=REQUIRED_LOG_FILES, expected_key_id=self.get_indexer_in_use_key_ids(index_nodes, key_type="log"))
+        validate_log_files()
         # Read path under the re-enabled key: restart, re-check files, scans
         self.restart_index_nodes(index_nodes)
         self.sleep(flush_wait, "[STEP 6] Waiting for the reopened stats log to be written")
-        self.validate_log_encryption_files_encrypted(index_nodes, require_files=REQUIRED_LOG_FILES, expected_key_id=self.get_indexer_in_use_key_ids(index_nodes, key_type="log"))
+        validate_log_files()
         self.run_scan_validation(select_queries)
         self.log.info(f"[STEP 6] PASSED - log files encrypted again with {final_log_keys} and readable after restart")
 
@@ -8207,7 +8234,8 @@ class GSIEncryptionAtRestStaticTopology(GSIEncryptionAtRestBase, BaseSecondaryIn
         # STEP 2
         other_keys = self.poll_for_new_indexer_key_ids(index_nodes, [], timeout=600,
                                                        label="[STEP 2] ", key_type="other")
-        self._validate_metadata_repo(index_nodes, self.get_indexer_in_use_key_ids(index_nodes, key_type="other"), "[STEP 2] ")
+        if "" not in self._other_in_use_ids_raw(index_nodes):  # plaintext metadata until the STEP 3 DEK drop
+            self._validate_metadata_repo(index_nodes, self.get_indexer_in_use_key_ids(index_nodes, key_type="other"), "[STEP 2] ")
         self.log.info(f"[STEP 2] PASSED - 'other' key(s) in use: {other_keys}")
 
         # STEP 3: drop 'other' DEKs -> re-encryption
@@ -9365,7 +9393,7 @@ class GSIEncryptionAtRestStaticTopology(GSIEncryptionAtRestBase, BaseSecondaryIn
            ("cleanupCorruptDataDirIfEncrypted removed"); then enable + force-encrypt the bucket.
            Retain override (test_retain_corrupt_index_backup) on: planted .corruptData kept
            across restart; off again: swept. Backup switch (enable_corrupt_index_backup) off:
-           cleanup doesn't run, planted .corruptData kept across restart; on again: swept
+           cleanup still runs (MB-73160), planted .corruptData swept
         4. Disable + drop DEKs on bucket only (bucket_2 still encrypted); corrupt again:
            no backup ("skipping backup: bucket encryption is active")
         5. Disable + drop DEKs on bucket_2; corrupt again, kill the indexer: backup taken again
@@ -9450,15 +9478,13 @@ class GSIEncryptionAtRestStaticTopology(GSIEncryptionAtRestBase, BaseSecondaryIn
         self.restart_index_nodes(index_nodes)
         self._wait_for_corrupt_data_removed(index_nodes, "[STEP 3] ", timeout=120)
 
-        # Backup switch off (MB-69503 spec): the cleanup only runs when backups are enabled,
-        # so an existing .corruptData is left untouched across a restart; on again: swept
+        # Backup switch off: cleanup is no longer gated by it (MB-73160), .corruptData still swept
         backup = "indexer.settings.enable_corrupt_index_backup"
         settings_rest.set_index_settings({backup: False})
         try:
             self._plant_corrupt_data_backup(index_nodes)
             self.restart_index_nodes(index_nodes)
-            self.assertTrue(all(self._existing_corrupt_data_dirs(n) for n in index_nodes),
-                            f"[STEP 3] .corruptData removed with {backup} off")
+            self._wait_for_corrupt_data_removed(index_nodes, f"[STEP 3] {backup} off: ", timeout=120)
         finally:
             settings_rest.set_index_settings({backup: True})
         self.restart_index_nodes(index_nodes)

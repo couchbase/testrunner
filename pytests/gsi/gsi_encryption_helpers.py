@@ -4077,7 +4077,7 @@ class GSIEncryptionAtRestBase:
         return index_nodes
 
     def set_indexer_snapshot_settings(self, index_nodes, step_prefix="[STEP 2]"):
-        for index_node in index_nodes:
+        for index_node in index_nodes[:1]:  # cluster-wide settings; per-node POSTs race on the metakv rev
             rest = RestConnection(index_node)
             rest.set_index_settings({"indexer.settings.persisted_snapshot.moi.interval": 60000})
             rest.set_index_settings({"indexer.settings.persisted_snapshot_init_build.moi.interval": 60000})
@@ -4204,6 +4204,8 @@ class GSIEncryptionAtRestBase:
                     self.log.warning(f"[RESTART] {stats_files[node.ip]} on {node.ip} not rewritten after the scans; "
                                      f"persisted stats may differ after the restart")
             state_before = self._capture_read_back_state(index_nodes)
+            no_snap = lambda n: len(self.gsi_encryption_helper.grep_with_cbcat(n, f"{self.gsi_encryption_helper.get_log_path(n)}/indexer.log", ["openSnapshot.*No Snapshot Found"], 10 ** 6))
+            no_snap_before = {n.ip: no_snap(n) for n in index_nodes}  # a rebuild opens with no snapshot
 
         for node in index_nodes:
             if restart_mode == "kill":
@@ -4232,12 +4234,13 @@ class GSIEncryptionAtRestBase:
 
         # Index data: rebuilt from KV instead of recovered from the snapshot
         rebuilt, recovered = [], []
+        no_snap_ips = {n.ip for n in index_nodes if no_snap(n) != no_snap_before[n.ip]}  # !=: rotated log -> 10% rule
         for key, stats in stats_after.items():
             items = stats.get("items_count", 0)
             if not items:
                 continue
             docs_indexed = stats.get("num_docs_indexed", 0)
-            (rebuilt if docs_indexed >= 0.1 * items else recovered).append(
+            (rebuilt if docs_indexed >= 0.1 * items and key[0].split(":")[0] in no_snap_ips else recovered).append(
                 f"{key}: num_docs_indexed={docs_indexed}, items_count={items}")
         if expect_rebuild and recovered:
             problems.append(f"indexes recovered from snapshot, expected a rebuild: {recovered}")

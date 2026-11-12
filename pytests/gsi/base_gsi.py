@@ -603,7 +603,7 @@ class BaseSecondaryIndexingTests(QueryTests):
                     needs[ip].add("data_files_key_id")
                 if is_vector:
                     needs[ip].add("codebook")
-                if other_enabled:
+                if other_enabled and not getattr(self, "metadata_repo_mixed_reason", None):
                     needs[ip].add("metadata_repo")
         for category, node_results in results.items():
             if not isinstance(node_results, dict):
