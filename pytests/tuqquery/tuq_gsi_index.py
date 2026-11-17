@@ -1111,8 +1111,10 @@ class QueriesIndexTests(QueryTests):
                              "AND  NOT (department = 'Manager') ORDER BY name limit 10"
                 actual_result_within = self.run_cbq_query()
                 plan = self.ExplainPlanHelper(actual_result_within)
+                self.log.info(f"plan: {plan}")
                 self.assertTrue(plan['~children'][0]['~children'][0]['#operator'] == 'IntersectScan'
-                                or plan['~children'][0]['~children'][0]['#operator'] == 'UnionScan')
+                                or plan['~children'][0]['~children'][0]['#operator'] == 'UnionScan',
+                                f"Expected IntersectScan/UnionScan, plan: {plan}")
                 if plan['~children'][0]['~children'][0]['#operator'] == 'UnionScan':
                     result1 = plan['~children'][0]['~children'][0]['scans'][0]['scans'][0]['scan']['index']
                     result2 = plan['~children'][0]['~children'][0]['scans'][0]['scans'][1]['scan']['index']
@@ -1891,7 +1893,9 @@ class QueriesIndexTests(QueryTests):
                              "order BY name limit 10"
                 actual_result = self.run_cbq_query()
                 plan = self.ExplainPlanHelper(actual_result)
-                self.assertTrue(plan['~children'][0]['~children'][0]['index'] == 'nested_idx4')
+                self.log.info(f"plan: {plan}")
+                self.assertTrue(plan['~children'][0]['~children'][0].get('index') == 'nested_idx4',
+                                f"Expected nested_idx4, plan: {plan}")
 
                 self.query = "EXPLAIN select name from {0} WHERE ANY task IN {0}.tasks SATISFIES  (ANY " \
                              "innertask IN task SATISFIES innertask='Search' end) END ".format(query_bucket) + \
@@ -3922,8 +3926,9 @@ class QueriesIndexTests(QueryTests):
                              "SATISFIES  i = 'art' END) ".format(query_bucket) + "order BY name limit 10"
                 actual_result = self.run_cbq_query()
                 plan = self.ExplainPlanHelper(actual_result)
+                self.log.info(f"plan: {plan}")
                 self.assertTrue(plan['~children'][0]['~children'][0]['#operator'] == 'DistinctScan',
-                                "Union Scan is not being used")
+                                f"Expected DistinctScan, plan: {plan}")
                 result1 = plan['~children'][0]['~children'][0]['scan']['index']
                 self.assertTrue(result1 == idx)
                 self.query = "select name from {0} WHERE department = 'Support' and ANY i IN {0}.hobbies.hobby " \
