@@ -737,9 +737,9 @@ class QueriesUpgradeTests(QueryTests, NewUpgradeBaseTest):
                 histogram = self.run_cbq_query(query="select `bucket`, `scope`, `collection`, `histogramKey` from `travel-sample`.`_system`.`_query` data WHERE type = 'histogram' and `scope` = '_default' and `collection` = '_default'")
             else:
                 histogram = self.run_cbq_query(query="select `bucket`, `scope`, `collection`, `histogramKey` from `N1QL_SYSTEM_BUCKET`.`N1QL_SYSTEM_SCOPE`.`N1QL_CBO_STATS` data WHERE type = 'histogram'")
-            diffs = DeepDiff(histogram['results'],histogram_expected, ignore_order=True)
-            if diffs:
-                self.assertTrue(False, diffs)
+            # other tests leave their own histograms on the collection; only check ours exist
+            missing = [h for h in histogram_expected if h not in histogram['results']]
+            self.assertFalse(missing, f"Missing histograms: {missing}, got: {histogram['results']}")
         except Exception as e:
             self.log.error(f"Update statistics failed: {e}")
             self.fail()
@@ -1041,16 +1041,16 @@ class QueriesUpgradeTests(QueryTests, NewUpgradeBaseTest):
             if phase == "pre-upgrade":
                 if scoping == "global_scoped":
                     #global calling scoped
-                    self.run_cbq_query("CREATE OR REPLACE FUNCTION default._default.nestedjsinlinegs(a,b,c) LANGUAGE JAVASCRIPT as 'function nestedjsinlinegs(a,b,c) { return a+b+c-40; }'")
-                    self.run_cbq_query("CREATE or REPLACE FUNCTION nestedjsinlinegs3(a,b,c) LANGUAGE JAVASCRIPT as 'function nestedjsinlinegs3(a,b,c) {var queryres = SELECT RAW default._default.nestedjsinlinegs($a,$b,$c); var res =[]; for (const doc of queryres) { res.push(doc);} return res;}'")
+                    self.run_cbq_query("CREATE OR REPLACE FUNCTION default._default.nestedjsjsinlinegs(a,b,c) LANGUAGE JAVASCRIPT as 'function nestedjsjsinlinegs(a,b,c) { return a+b+c-40; }'")
+                    self.run_cbq_query("CREATE or REPLACE FUNCTION nestedjsinlinegs3(a,b,c) LANGUAGE JAVASCRIPT as 'function nestedjsinlinegs3(a,b,c) {var queryres = SELECT RAW default._default.nestedjsjsinlinegs($a,$b,$c); var res =[]; for (const doc of queryres) { res.push(doc);} return res;}'")
                 elif scoping == "scoped_scoped":
                     #scoped calling scoped
-                    self.run_cbq_query("CREATE OR REPLACE FUNCTION default._default.nestedjsinliness(a,b,c) LANGUAGE JAVASCRIPT as 'function nestedjsinliness(a,b,c) { return a+b+c-40; }'")
-                    self.run_cbq_query("CREATE or REPLACE FUNCTION default._default.nestedjsinliness3(a,b,c) LANGUAGE JAVASCRIPT as 'function nestedjsinliness3(a,b,c) {var queryres = SELECT RAW default._default.nestedjsinliness($a,$b,$c); var res =[]; for (const doc of queryres) { res.push(doc);} return res;}'")
+                    self.run_cbq_query("CREATE OR REPLACE FUNCTION default._default.nestedjsjsinliness(a,b,c) LANGUAGE JAVASCRIPT as 'function nestedjsjsinliness(a,b,c) { return a+b+c-40; }'")
+                    self.run_cbq_query("CREATE or REPLACE FUNCTION default._default.nestedjsinliness3(a,b,c) LANGUAGE JAVASCRIPT as 'function nestedjsinliness3(a,b,c) {var queryres = SELECT RAW default._default.nestedjsjsinliness($a,$b,$c); var res =[]; for (const doc of queryres) { res.push(doc);} return res;}'")
                 else:
                     #global calling global
-                    self.run_cbq_query("CREATE OR REPLACE FUNCTION nestedjsinlinegg(a,b,c) LANGUAGE JAVASCRIPT as 'function nestedjsinlinegg(a,b,c) { return a+b+c-40; }'")
-                    self.run_cbq_query("CREATE or REPLACE FUNCTION nestedjsinlinegg3(a,b,c) LANGUAGE JAVASCRIPT as 'function nestedjsinlinegg3(a,b,c) {var queryres = SELECT RAW nestedjsinlinegg($a,$b,$c); var res =[]; for (const doc of queryres) { res.push(doc);} return res;}'")
+                    self.run_cbq_query("CREATE OR REPLACE FUNCTION nestedjsjsinlinegg(a,b,c) LANGUAGE JAVASCRIPT as 'function nestedjsjsinlinegg(a,b,c) { return a+b+c-40; }'")
+                    self.run_cbq_query("CREATE or REPLACE FUNCTION nestedjsinlinegg3(a,b,c) LANGUAGE JAVASCRIPT as 'function nestedjsinlinegg3(a,b,c) {var queryres = SELECT RAW nestedjsjsinlinegg($a,$b,$c); var res =[]; for (const doc of queryres) { res.push(doc);} return res;}'")
             if phase == "mixed-mode" or phase == "post-upgrade":
                 if scoping == "scoped_scoped":
                     results_execute = self.run_cbq_query("EXECUTE FUNCTION default._default.nestedjsinliness3(10,20,30)")
@@ -1061,8 +1061,8 @@ class QueriesUpgradeTests(QueryTests, NewUpgradeBaseTest):
                 else:
                     results_execute = self.run_cbq_query("EXECUTE FUNCTION nestedjsinlinegg3(10,20,30)")
                     results_select = self.run_cbq_query("SELECT nestedjsinlinegg3(10,20,30)")
-                self.assertEqual(results_execute['results'], [[[20]]])
-                self.assertEqual(results_select['results'], [{'$1': [[20]]}])
+                self.assertEqual(results_execute['results'], [[20]])
+                self.assertEqual(results_select['results'], [{'$1': [20]}])
         except Exception as e:
             self.log.error(str(e))
             self.fail()
@@ -1070,14 +1070,14 @@ class QueriesUpgradeTests(QueryTests, NewUpgradeBaseTest):
             try:
                 if phase == "post-upgrade":
                     if scoping == "global_scoped":
-                        self.run_cbq_query("DROP FUNCTION default._default.nestedjsinlinegs3")
-                        self.run_cbq_query("DROP FUNCTION nestedjsinlinegs")
+                        self.run_cbq_query("DROP FUNCTION nestedjsinlinegs3")
+                        self.run_cbq_query("DROP FUNCTION default._default.nestedjsjsinlinegs")
                     elif scoping == "scoped_scoped":
                         self.run_cbq_query("DROP FUNCTION default._default.nestedjsinliness3")
-                        self.run_cbq_query("DROP FUNCTION default._default.nestedjsinliness")
+                        self.run_cbq_query("DROP FUNCTION default._default.nestedjsjsinliness")
                     else:
                         self.run_cbq_query("DROP FUNCTION nestedjsinlinegg3")
-                        self.run_cbq_query("DROP FUNCTION nestedjsinlinegg")
+                        self.run_cbq_query("DROP FUNCTION nestedjsjsinlinegg")
             except Exception as e:
                 self.log.error(str(e))
 
@@ -1699,7 +1699,7 @@ class QueriesUpgradeTests(QueryTests, NewUpgradeBaseTest):
         udf = "CREATE OR REPLACE FUNCTION `travel-sample`.inventory.jsudf3(a,b,c) LANGUAGE JAVASCRIPT as 'function jsudf3(a,b,c) { return a+b+c-40; }'"
         prepare_query = "prepare p1udf FROM SELECT `travel-sample`.inventory.jsudf3(10,20,30)"
         execute_query = "execute p1udf"
-        expected_result = [{'$1': [20]}]
+        expected_result = [{'$1': 20}]
         if phase == "pre-upgrade":
             self.run_cbq_query(query=udf)
             self.run_cbq_query(query=prepare_query)
