@@ -4487,6 +4487,19 @@ class RestConnection(object):
         response, content = http.request(api, "POST", headers=headers, body=json.dumps(body))
         return response, content
 
+    def set_completed_max_plan_size(self, server, size):
+        http = httplib2.Http(disable_ssl_certificate_validation=True)
+        n1ql_port = CbServer.n1ql_port
+        protocol = "http"
+        if CbServer.use_https:
+            n1ql_port = str(CbServer.ssl_port_map.get(str(n1ql_port), str(n1ql_port)))
+            protocol = "https"
+        api = "%s://%s:%s/" % (protocol, server.ip, n1ql_port) + "admin/settings"
+        body = {"completed-max-plan-size": size}
+        headers = self._create_headers_with_auth('Administrator', 'password')
+        response, content = http.request(api, "POST", headers=headers, body=json.dumps(body))
+        return response, content
+
     def set_profiling(self, server, setting):
         http = httplib2.Http(disable_ssl_certificate_validation=True)
         n1ql_port = CbServer.n1ql_port
