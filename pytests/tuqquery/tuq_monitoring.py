@@ -1050,6 +1050,140 @@ class QueryMonitoringTests(QueryTests):
             self.rest.set_completed_requests_collection_duration(self.master, 1000)
             self.run_cbq_query('DELETE FROM system:completed_requests')
 
+    def _plan_summary(self, client_context_id, wait=5):
+        """(plan_bytes, plan_text) for the one completed_requests entry with this clientContextID.
+
+        Polls for up to `wait` seconds: completed_requests logging is not guaranteed to be
+        queryable the instant the client gets its HTTP response, particularly right after a slow
+        statement like the oversized UNION used by this test's own cap-enforcement cases.
+        """
+        deadline = time.time() + wait
+        result = {'results': []}
+        while True:
+            result = self.run_cbq_query(
+                query="SELECT LENGTH(ENCODE_JSON(META(r).plan)) AS plan_bytes, "
+                      "ENCODE_JSON(META(r).plan) AS plan_text FROM system:completed_requests AS r "
+                      "WHERE r.clientContextID = '{0}'".format(client_context_id))
+            if len(result['results']) == 1 or time.time() >= deadline:
+                break
+            time.sleep(0.5)
+        self.assertEqual(len(result['results']), 1,
+                         "MB-75427: expected exactly 1 completed_requests entry for {0}, got {1}"
+                         .format(client_context_id, result))
+        row = result['results'][0]
+        return row['plan_bytes'], row['plan_text']
+
+    def test_completed_requests_timings_plan_size_capped(self):
+        """MB-75427: a profile=timings plan in system:completed_requests must be capped by
+        completed-max-plan-size exactly like a profile=off plan.
+
+        Before the fix, LogRequest (server/completed_requests.go) stored GetFmtTimings()'s output
+        verbatim with no size check, so a large profile=timings plan was retained in full even when
+        completed-max-plan-size was smaller than it, or 0. Repeated across completed_requests
+        entries this grew query heap unbounded (AV-152668: ~1500 entries, ~3.5 GB heap). After the
+        fix (8.0.5-6653 / 8.6.0-1047) parsed timings get the same two rules as the marshalled plan:
+        oversized -> a "Plan (X) exceeds maximum permitted (Y) size." WARNING, maxPlanSize == 0 ->
+        "Plan inclusion disabled.".
+        """
+        # A profile=timings response embeds the full plan inline in the live HTTP reply regardless
+        # of completed-max-plan-size (that setting only caps what gets stored in
+        # system:completed_requests), and each UNION term nests the plan one level deeper. 300
+        # terms (the bug report's own repro size, chosen for a 256 KiB cap) recurses deep enough to
+        # hit Python's JSON-decode recursion limit when the harness parses that live response. We
+        # cap at 8 KiB instead of 256 KiB (see below), so far fewer terms are needed to exceed it.
+        num_union_terms = self.input.param("num_union_terms", 20)
+        default_max_plan_size = 256 * 1024
+        # A plan from num_union_terms UNION terms is assumed to exceed completed-max-plan-size for
+        # the cap-enforcement checks (1-2). Using the 256 KiB default for that would make those
+        # checks depend on the plan actually being over 256 KiB, which varies by build/schema; an
+        # 8 KiB cap is comfortably under any real plan's size regardless of exact byte count.
+        enforce_cap_size = 8 * 1024
+
+        def union_statement(terms):
+            return " UNION ".join(
+                'SELECT "c{0}" AS cName, (SELECT RAW COUNT(*) FROM default)[0] AS cnt'.format(i)
+                for i in range(terms))
+
+        large_statement = union_statement(num_union_terms)
+        small_statement = union_statement(1)
+
+        def run_tagged(statement, profile, client_context_id):
+            result = self.run_cbq_query(
+                query=statement,
+                query_params={'profile': profile, 'client_context_id': client_context_id})
+            self.assertEqual(result['status'], 'success',
+                             "MB-75427: {0} ({1}) failed: {2}".format(client_context_id, profile,
+                                                                      result))
+
+        try:
+            self.rest.set_completed_requests_collection_duration(self.master, 0)
+            self.rest.set_completed_max_plan_size(self.master, enforce_cap_size)
+            self.run_cbq_query('DELETE FROM system:completed_requests')
+
+            # 1. Oversized plan, profile=off: the path that was already enforced pre-fix, kept here
+            # as the regression baseline the profile=timings path must match.
+            run_tagged(large_statement, 'off', 'mb75427-off')
+            off_bytes, off_text = self._plan_summary('mb75427-off')
+            self.assertLess(off_bytes, 1024,
+                            "MB-75427: profile=off oversized plan not capped, size {0}"
+                            .format(off_bytes))
+            self.assertIn('exceeds maximum permitted', off_text,
+                          "MB-75427: profile=off plan missing size-exceeded WARNING: {0}"
+                          .format(off_text))
+
+            # 2. Oversized plan, profile=timings: the actual bug. Must be capped the same way, not
+            # stored verbatim.
+            run_tagged(large_statement, 'timings', 'mb75427-timings')
+            timings_bytes, timings_text = self._plan_summary('mb75427-timings')
+            self.assertLess(timings_bytes, 1024,
+                            "MB-75427: profile=timings oversized plan not capped, size {0} bytes "
+                            "(bug: GetFmtTimings() output stored with no size check)"
+                            .format(timings_bytes))
+            self.assertIn('exceeds maximum permitted', timings_text,
+                          "MB-75427: profile=timings plan missing size-exceeded WARNING: {0}"
+                          .format(timings_text))
+
+            # 3. completed-max-plan-size == 0: both profiles must disable plan storage entirely,
+            # not just cap it, and profile=timings must match profile=off here too.
+            self.run_cbq_query('DELETE FROM system:completed_requests')
+            self.rest.set_completed_max_plan_size(self.master, 0)
+            run_tagged(large_statement, 'off', 'mb75427-off-zero')
+            run_tagged(large_statement, 'timings', 'mb75427-timings-zero')
+            _, off_zero_text = self._plan_summary('mb75427-off-zero')
+            _, timings_zero_text = self._plan_summary('mb75427-timings-zero')
+            # ENCODE_JSON renders differently depending on whether the server stored `plan` as an
+            # object or as a raw string (an implementation detail, not part of the fix), so check
+            # content via substring rather than hardcoding one exact wire representation.
+            self.assertIn('Plan inclusion disabled.', off_zero_text,
+                          "MB-75427: profile=off with completed-max-plan-size=0 not disabled: {0}"
+                          .format(off_zero_text))
+            self.assertIn('Plan inclusion disabled.', timings_zero_text,
+                          "MB-75427: profile=timings with completed-max-plan-size=0 not "
+                          "disabled: {0}".format(timings_zero_text))
+            # The fix's actual guarantee: profile=timings must be stored identically to profile=off
+            # here, not just "also disabled" by some other representation.
+            self.assertEqual(off_zero_text, timings_zero_text,
+                             "MB-75427: profile=off and profile=timings store "
+                             "completed-max-plan-size=0 differently: off={0} timings={1}"
+                             .format(off_zero_text, timings_zero_text))
+
+            # 4. Negative control: a plan under the cap, profile=timings, must still be stored in
+            # full -- the fix must not blanket-suppress every timings plan, only oversized ones.
+            self.run_cbq_query('DELETE FROM system:completed_requests')
+            self.rest.set_completed_max_plan_size(self.master, default_max_plan_size)
+            run_tagged(small_statement, 'timings', 'mb75427-timings-small')
+            _, small_text = self._plan_summary('mb75427-timings-small')
+            self.assertTrue(any(key in small_text for key in ('~operator', '~time')),
+                            "MB-75427: in-budget profile=timings plan was replaced by a WARNING "
+                            "instead of stored in full: {0}".format(small_text))
+            self.assertNotIn('WARNING', small_text,
+                             "MB-75427: in-budget profile=timings plan wrongly capped: {0}"
+                             .format(small_text))
+        finally:
+            self.rest.set_completed_requests_collection_duration(self.master, 1000)
+            self.rest.set_completed_max_plan_size(self.master, default_max_plan_size)
+            self.run_cbq_query('DELETE FROM system:completed_requests')
+
     # POSTs a raw JSON request body to the master's query service; query_tool puts parameters in the
     # URL, which cannot carry a multi-MB parameter.
     def _post_query_body(self, body):
