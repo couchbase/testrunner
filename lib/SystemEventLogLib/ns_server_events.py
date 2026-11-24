@@ -1,5 +1,5 @@
 from SystemEventLogLib.Events import Event
-from cb_constants.system_event_log import NsServer
+from constants.cb_constants.system_event_log import NsServer
 
 
 class NsServerEvents(object):

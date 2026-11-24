@@ -19,6 +19,7 @@ class NsServer(object):
     AutoFailoverFailed = 16
     AutoFailoverWarning = 17
     MasterSelected = 18
+    ServiceCrashed = 19
 
     BabySitterRespawn = 0
     NodeOffline = 0

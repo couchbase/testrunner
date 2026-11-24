@@ -28,6 +28,8 @@ from couchbase_helper.documentgenerator import SDKDataLoader
 
 class StableTopFTS(FTSBaseTest):
 
+    WIKI_BUCKET_RAM_MB = 1024
+
     def setUp(self):
         super(StableTopFTS, self).setUp()
         self.ignore_wiki = False
@@ -47,6 +49,8 @@ class StableTopFTS(FTSBaseTest):
                            + self._input.param("sasl_buckets", 0)
                            + int(self._input.param("default_bucket", True)))
             kv_floor = max(MIN_KV_QUOTA, num_buckets * MIN_KV_QUOTA)
+            if self._testMethodName == "index_wiki":
+                kv_floor = max(kv_floor, self.WIKI_BUCKET_RAM_MB)
             try:
                 used = int(rest.get_pools_default().get("storageTotals", {})
                            .get("ram", {}).get("quotaUsedPerNode", 0))
@@ -880,7 +884,25 @@ class StableTopFTS(FTSBaseTest):
         self.generate_random_queries(alias, self.num_queries, self.query_types)
         self.run_query_and_compare(alias, es_index_name=emp_wiki_es_alias)
 
+    def _grow_bucket_for_wiki(self, bucket_name):
+        rest = RestConnection(self._cb_cluster.get_master_node())
+        ram = rest.get_pools_default().get("storageTotals", {}).get("ram", {})
+        kv_quota_mb = int(ram.get("quotaTotalPerNode", 0)) // (1024 * 1024)
+        used_mb = int(ram.get("quotaUsedPerNode", 0)) // (1024 * 1024)
+        bucket = rest.get_bucket_json(bucket_name)
+        current_mb = int(bucket["quota"]["rawRAM"]) // (1024 * 1024)
+        target_mb = min(self.WIKI_BUCKET_RAM_MB, kv_quota_mb - (used_mb - current_mb))
+        if target_mb < self.WIKI_BUCKET_RAM_MB:
+            self.log.warning("kv quota {0}MB leaves only {1}MB for '{2}'; the wiki load "
+                             "wants {3}MB".format(kv_quota_mb, target_mb, bucket_name,
+                                                  self.WIKI_BUCKET_RAM_MB))
+        if target_mb > current_mb:
+            self.log.info("Growing '{0}' from {1}MB to {2}MB for the wiki load"
+                          .format(bucket_name, current_mb, target_mb))
+            rest.change_bucket_props(bucket_name, ramQuotaMB=target_mb)
+
     def index_wiki(self):
+        self._grow_bucket_for_wiki('default')
         self.load_wiki(lang=self.lang)
         bucket = self._cb_cluster.get_bucket_by_name('default')
         collection_index, type, index_scope, index_collections = self.define_index_parameters_collection_related()
@@ -1370,7 +1392,8 @@ class StableTopFTS(FTSBaseTest):
             n1ql_executor = self._cb_cluster
         else:
             n1ql_executor = None
-        if self.dataset == "all" and int(TestInputSingleton.input.param("doc_maps", 1)) == 1:
+        if self.dataset == "all" and int(TestInputSingleton.input.param("doc_maps", 1)) == 1 \
+                and not TestInputSingleton.input.param("default_map", False):
             #ignoring wiki results from the elastic result to match couchbase behaviour
             self.ignore_wiki = True
 
@@ -1712,11 +1735,14 @@ class StableTopFTS(FTSBaseTest):
         # drop and recreate the index, load again
 
         self.create_es_index_mapping(index.es_custom_map, index.index_definition)
-        gen = copy.deepcopy(self.create_gen)
-        task = self.es.async_bulk_load_ES(
-            index_name=FTSBaseTest.get_es_index_name(), gen=gen,
-            op_type='create')
-        task.result()
+        if self.container_type == 'bucket':
+            gen = copy.deepcopy(self.create_gen)
+            task = self.es.async_bulk_load_ES(
+                index_name=FTSBaseTest.get_es_index_name(), gen=gen,
+                op_type='create')
+            task.result()
+        else:
+            self.load_data()
         self.wait_for_indexing_complete()
         try:
             if self.run_via_n1ql:

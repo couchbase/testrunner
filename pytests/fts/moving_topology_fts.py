@@ -7,6 +7,7 @@ from threading import Thread
 
 from lib import global_vars
 from lib.SystemEventLogLib.fts_service_events import SearchServiceEvents
+from lib.SystemEventLogLib.ns_server_events import NsServerEvents
 from .fts_base import FTSBaseTest, NodeHelper, FloatingServers, UDFHelper, LazyIndexUpdateHelper
 from couchbase_helper.documentgenerator import SDKDataLoader
 from TestInput import TestInputSingleton
@@ -16,6 +17,8 @@ from lib.membase.api.rest_client import RestConnection, RestHelper
 
 
 class MovingTopFTS(FTSBaseTest):
+
+    REBALANCE_OUT_FTS_QUOTA_MB = 3100
 
     def suite_setUp(self):
         pass
@@ -55,10 +58,6 @@ class MovingTopFTS(FTSBaseTest):
         self.fts_target_node = None
         self.index_src=None
         self.validation_data = None
-        try:
-            RestConnection(self._cb_cluster.__master_node()[0]).modify_memory_quota(kv_quota=512,fts_quota=2500)
-        except Exception as e:
-            self.log.info(f"Error modifying memory quota: {e}")
         if TestInputSingleton.input.param("custom_queries_enabled", False):
             from .udf_datagen.udf_datagen import generate_docs, compute_ground_truth
             self._udf = UDFHelper(self)
@@ -481,6 +480,13 @@ class MovingTopFTS(FTSBaseTest):
         self._cb_cluster.disable_retry_rebalance()
 
     def rebalance_out_during_index_building(self):
+        rest = RestConnection(self._cb_cluster.get_master_node())
+        if not rest.set_service_memoryQuota(service='ftsMemoryQuota',
+                                            memoryQuota=self.REBALANCE_OUT_FTS_QUOTA_MB):
+            self.fail("Could not raise the FTS memory quota to {0}MB"
+                      .format(self.REBALANCE_OUT_FTS_QUOTA_MB))
+        self.log.info("FTS memory quota set to {0}MB"
+                      .format(self.REBALANCE_OUT_FTS_QUOTA_MB))
         self.load_data()
         self.create_fts_indexes_all_buckets()
         self.sleep(30)
@@ -1948,6 +1954,7 @@ class MovingTopFTS(FTSBaseTest):
             self.log.info("Expected exception : %s" % e)
         NodeHelper.start_couchbase(node)
         NodeHelper.wait_warmup_completed([node])
+        self.wait_for_indexing_complete()
         self.run_query_and_compare(index)
         frest = RestConnection(self._cb_cluster.get_fts_nodes()[0])
         err = self.validate_partition_distribution(frest)
@@ -2042,11 +2049,8 @@ class MovingTopFTS(FTSBaseTest):
             except Exception as e:
                 self.log.info(str(e))
             self.sleep(2)
-        # Register the crash without pinning a process id. A full disk makes cbft
-        # crash-loop, so the event carries whichever process died, not the one
-        # that happens to be alive when we look.
         global_vars.system_event_logs.add_event(
-            SearchServiceEvents.fts_crash_no_processid(node.ip))
+            NsServerEvents.service_crashed(node.ip, "fts", int(process_id), 137))
         shell._recover_disk_full_failure(self.index_path)
         self.sleep(2)
         self.run_query_and_compare(index)
@@ -2162,11 +2166,19 @@ class MovingTopFTS(FTSBaseTest):
         err = self.validate_partition_distribution(frest)
         if len(err) > 0:
             self.fail(err)
-        reb_thread = Thread(target=self._cb_cluster.rebalance_out_master,
+        if len(self._cb_cluster.get_kv_nodes()) > 1:
+            reb_target = self._cb_cluster.rebalance_out_master
+        else:
+            self.log.info("Only one kv node; rebalancing out a non-master node instead")
+            reb_target = self._cb_cluster.rebalance_out
+        reb_thread = Thread(target=reb_target,
                             name="rebalance",
                             args=())
         reb_thread.start()
         self.sleep(10)
+        if not RestConnection(self._cb_cluster.get_master_node())._rebalance_progress_status() == 'running':
+            reb_thread.join()
+            self.fail("Rebalance was not running when the bucket delete was attempted")
         for bucket in self._cb_cluster.get_buckets():
             self.log.info("Deleting bucket {0}".format(bucket.name))
             if not RestConnection(self._cb_cluster.get_master_node()).delete_bucket(bucket.name):
@@ -2554,8 +2566,17 @@ class MovingTopFTS(FTSBaseTest):
         nodes = rest.node_statuses()
         ejected_nodes = []
 
-        # first eject a master + non-master node
-        eject_nodes = [self._master] + [non_master_nodes[0]]
+        fts_set = set(self._cb_cluster.get_fts_nodes())
+        kv_set = set(self._cb_cluster.get_kv_nodes())
+
+        def leaves_kv_and_fts(candidate):
+            survivors = [n for n in non_master_nodes if n != candidate]
+            return (any(n in fts_set for n in survivors)
+                    and any(n in kv_set for n in survivors))
+
+        partner = next((n for n in non_master_nodes if leaves_kv_and_fts(n)),
+                       non_master_nodes[0])
+        eject_nodes = [self._master] + [partner]
 
         for eject in eject_nodes:
             for node in nodes:
@@ -2579,9 +2600,6 @@ class MovingTopFTS(FTSBaseTest):
         # fts node, and the create_fts_indexes_all_buckets() below then dies
         # with "No node in the cluster has 'fts' service enabled". Pick a pair
         # that leaves at least one kv and one fts node behind.
-        fts_set = set(self._cb_cluster.get_fts_nodes())
-        kv_set = set(self._cb_cluster.get_kv_nodes())
-
         def keeps_services(candidates):
             survivors = [self._master] + [n for n in non_master_nodes
                                           if n not in candidates]

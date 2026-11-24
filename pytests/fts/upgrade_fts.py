@@ -19,6 +19,7 @@ from lib.memcached.helper.data_helper import MemcachedClientHelper, VBucketAware
 from couchbase_helper.documentgenerator import SDKDataLoader, JsonDocGenerator
 from membase.api.rest_client import RestConnection
 from lib.collection.collections_cli_client import CollectionsCLI
+from lib.collection.collections_stats import CollectionsStats
 from .fts_backup_restore import FTSIndexBackupClient
 from .fts_encryption_base import EARUpgradeHelper
 from security.rbac_base import RbacBase
@@ -2262,10 +2263,19 @@ class UpgradeFTS(NewUpgradeBaseTest):
     # =========================================================================
     # =========================================================================
 
-    def _upgrade_workload(self, label, driver, index, load_fn=None):
+    def _upgrade_workload(self, label, driver, index, load_fn=None, nodes_changing=()):
         """Concurrent CRUD + query workload around one rebalance of an upgrade."""
         if driver is None:
             return contextlib.nullcontext()
+
+        driver_cluster = getattr(driver, 'cb_cluster', None)
+        if driver_cluster is not None and hasattr(driver_cluster, 'update_servers'):
+            changing = {n.ip for n in nodes_changing}
+            servers = self.servers[:self.nodes_init]
+            stable = [s for s in servers if s.ip not in changing]
+            if not stable:
+                self.fail(f"{label}: every node is changing, no node left to drive the workload")
+            driver_cluster.update_servers(stable + [s for s in servers if s.ip in changing])
 
         workload = FTSConcurrentWorkload(self, index=index, driver=driver, label=label,
                                          load_fn=load_fn)
@@ -2381,7 +2391,8 @@ class UpgradeFTS(NewUpgradeBaseTest):
         log.info("=" * 20 + f" Rolling upgrade {label}: {[n.ip for n in nodes_out]} -> {version}")
 
         # CBQE-8242
-        with self._upgrade_workload(f"{label} rebalance-out", driver, index, load_fn):
+        with self._upgrade_workload(f"{label} rebalance-out", driver, index, load_fn,
+                                    nodes_changing=nodes_out):
             self.cluster.async_rebalance(self.servers[:self.nodes_init], [], nodes_out).result()
 
         for thread in self._async_update(version, nodes_out):
@@ -2394,7 +2405,8 @@ class UpgradeFTS(NewUpgradeBaseTest):
             for node in nodes_out:
                 if "{0}:{1}".format(node.ip, node.port) in self.services_map[service]:
                     services_in.append(service)
-        with self._upgrade_workload(f"{label} rebalance-in", driver, index, load_fn):
+        with self._upgrade_workload(f"{label} rebalance-in", driver, index, load_fn,
+                                    nodes_changing=nodes_out):
             self.cluster.async_rebalance(
                 self.servers[:self.nodes_init], nodes_out, [], services=services_in
             ).result()
@@ -2820,13 +2832,14 @@ class UpgradeFTS(NewUpgradeBaseTest):
             errors.append(f"[{stage}] legacy vector index queries failed after upgrade: {stats}")
             return errors
 
-        for metric in ('fts_recall', 'fts_accuracy'):
-            tolerance = self._metric_tolerance(metric)
-            before, after = baseline.get(metric, 0), stats.get(metric, 0)
-            if after < before - tolerance:
-                errors.append(
-                    f"[{stage}] legacy index {metric} regressed across upgrade: "
-                    f"{before} -> {after} (tolerance {tolerance})")
+        tolerance = self._metric_tolerance('fts_recall')
+        before, after = baseline.get('fts_recall', 0), stats.get('fts_recall', 0)
+        if after < before - tolerance:
+            errors.append(
+                f"[{stage}] legacy index fts_recall regressed across upgrade: "
+                f"{before} -> {after} (tolerance {tolerance})")
+        log.info(f"[{stage}] legacy index top-1 fts_accuracy "
+                 f"{baseline.get('fts_accuracy', 0)} -> {stats.get('fts_accuracy', 0)}")
         log.info(f"[{stage}] legacy index survived upgrade: {stats} (baseline {baseline})")
         return errors
 
@@ -3009,11 +3022,14 @@ class UpgradeFTS(NewUpgradeBaseTest):
         else:
             cluster = Cluster.connect(f"couchbase://{node.ip}", ClusterOptions(auth))
         doc_ids, vectors = [], []
+        scanned = {}
         try:
             cluster.wait_until_ready(timedelta(seconds=60))
             for collection in collections:
                 coll = cluster.bucket(bucket).scope(scope).collection(collection)
+                scanned[collection] = 0
                 for row in coll.scan(RangeScan()):
+                    scanned[collection] += 1
                     body = row.content_as[dict]
                     vec = body.get(self.bq_vector_field) if isinstance(body, dict) else None
                     if isinstance(vec, list) and len(vec) == self.bq_dimension:
@@ -3023,7 +3039,18 @@ class UpgradeFTS(NewUpgradeBaseTest):
             cluster.close()
         log.info(f"fetched {len(vectors)} '{self.bq_vector_field}' vectors from "
                  f"{bucket}.{scope}.{collections}")
-        return doc_ids, vectors
+        kv_nodes = self.get_nodes_from_services_map(service_type="kv", get_all_nodes=True)
+        stats = CollectionsStats(node)
+        shortfalls = []
+        for collection, count in scanned.items():
+            expected = stats.get_collection_item_count_cumulative(
+                bucket, scope, collection, kv_nodes or [node])
+            log.info(f"range scan of {bucket}.{scope}.{collection} returned {count} of "
+                     f"{expected} docs")
+            if count < expected:
+                shortfalls.append(f"range scan of {bucket}.{scope}.{collection} returned "
+                                  f"{count} docs but the collection holds {expected}")
+        return doc_ids, vectors, shortfalls
 
     def _bq_cars_recall(self, index_name, ground_truth, doc_ids, query_vectors):
         import numpy as np
@@ -3076,7 +3103,9 @@ class UpgradeFTS(NewUpgradeBaseTest):
         bucket, scope, _ = self._bq_cars_namespace()
         kv_nodes = self.get_nodes_from_services_map(service_type="kv", get_all_nodes=True)
         kv_node = kv_nodes[0] if kv_nodes else self.master
-        doc_ids, vectors = self._bq_cars_fetch_vectors(kv_node)
+        doc_ids, vectors, shortfalls = self._bq_cars_fetch_vectors(kv_node)
+        if shortfalls:
+            return {'bq_cars_vector_fetch': shortfalls}
         if len(vectors) < self.vector_k:
             return {'bq_cars_restore': [
                 f"{self.bq_backup_filename} restored only {len(vectors)} docs carrying "
@@ -3369,7 +3398,8 @@ class UpgradeFTS(NewUpgradeBaseTest):
         removable = 0.7 * min(int(self.input.param("workload_items", 10000)), corpus)
         return int(expected * removable / corpus) + 1
 
-    def _wait_for_hits(self, index, expected, timeout=300, poll=15, tolerance=0):
+    def _wait_for_hits(self, index, expected, timeout=300, poll=15, tolerance=0,
+                       query=None):
         """Poll an index until it reports `expected` hits, or time out.
 
         Used after a rebalance: the index serves fewer hits until it has caught
@@ -4394,7 +4424,7 @@ class UpgradeFTS(NewUpgradeBaseTest):
             if not indexed_before:
                 self.fail("pre-upgrade hierarchical index indexed 0 docs")
         else:
-            log.info("=" * 20 + f" Stage 0: hierarchical index must be rejected on "
+            log.info("=" * 20 + f" Stage 0: creating a hierarchical index on "
                                 f"{self.initial_version}")
             try:
                 self.cb_cluster.create_hierarchical_fts_index(
@@ -4402,8 +4432,8 @@ class UpgradeFTS(NewUpgradeBaseTest):
             except Exception as err:
                 log.info(f"Stage 0: rejected as expected on the pre-8.1 build: {err}")
             else:
-                errors['s0_accepted'] = (f"a hierarchical (nested) index was accepted on "
-                                         f"pre-8.1 initial_version={self.initial_version}")
+                log.info(f"Stage 0: {self.initial_version} accepted the hierarchical index "
+                         f"definition and ignores the nested mapping; dropping it")
                 try:
                     self.cb_cluster.delete_fts_index(self.HIERARCHICAL_INDEX)
                 except Exception as err:

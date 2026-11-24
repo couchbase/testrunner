@@ -1603,7 +1603,17 @@ class FTSIndex:
             self.index_type,
             self.name,
             rest.ip))
-        rest.update_fts_index(self.name, self.index_definition, self._source_name, self.scope)
+        for attempt in range(6):
+            try:
+                rest.update_fts_index(self.name, self.index_definition,
+                                      self._source_name, self.scope)
+                break
+            except Exception as err:
+                if "index missing for update" not in str(err) or attempt == 5:
+                    raise
+                self.__log.info("{0} not yet known on {1}, retrying the update in 5s"
+                                .format(self.name, rest.ip))
+                time.sleep(5)
         self.uuid = self.get_uuid()
         global_vars.system_event_logs.add_event(SearchServiceEvents.index_updated(rest.ip, self.uuid,
                                                                                   self.name, self._source_name))

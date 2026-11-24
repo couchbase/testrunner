@@ -43,15 +43,18 @@ class BLEVE:
     CUSTOM_STOP_FILTER = {"type": "stop",
                         "stopwords": STOPWORDS}
 
+    BLEVE_STD_ANALYZER = {
+        "type": "custom",
+        "tokenizer": "standard",
+        "filter": ["lowercase", "custom_stop_filter"]
+    }
+
     STD_ANALYZER = {
         "settings": {
             "analysis": {
                 "analyzer": {
-                    "custom_standard_analyzer": {
-                        "type": "custom",
-                        "tokenizer": "standard",
-                        "filter": ["lowercase", "custom_stop_filter"]
-                    }
+                    "default": BLEVE_STD_ANALYZER,
+                    "custom_standard_analyzer": BLEVE_STD_ANALYZER
                 },
                 "filter": {
                     "custom_stop_filter": CUSTOM_STOP_FILTER

@@ -30,7 +30,7 @@ class BQVectorSearch(VectorSearch):
         self.input = TestInputSingleton.input
         self.log = logger.Logger.get_logger()
 
-        self.bq_index_type = self.input.param("bq_index_type", "bivf-sq8")
+        self.bq_index_type = str(self.input.param("bq_index_type", "bivf-sq8")).strip().strip('"').strip("'")
         self.bq_recall_threshold = self.input.param("bq_recall_threshold", 70)
         self.bq_latency_threshold_ms = self.input.param("bq_latency_threshold_ms", 5000)
         self.bq_ram_growth_pct_threshold = self.input.param("bq_ram_growth_pct_threshold", 20)

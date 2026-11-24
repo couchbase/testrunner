@@ -3177,6 +3177,8 @@ class RemoteMachineShellConnection(KeepRefs):
                                               "couchbase-server-community")
                     output, error = self.execute_command(uninstall_cmd)
                     self.log_command_output(output, error)
+                    output, error = self.execute_command("rm -rf {0}".format(LINUX_CB_PATH))
+                    self.log_command_output(output, error)
             elif type in RPM_DIS_NAME:
                 """ Sometimes, vm left with unfinish uninstall/install process.
                     We need to kill them before doing uninstall """
