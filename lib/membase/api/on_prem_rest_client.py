@@ -1454,6 +1454,13 @@ class RestConnection(object):
                 return True
             except ServerUnavailableException:
                 self.sleep(1, "Waiting for analytics server to be ready")
+            except Exception as e:
+                # Analytics answers 503 (code 23000) while starting up;
+                # execute_statement_on_cbas raises it as "Request Rejected"
+                if "Request Rejected" not in str(e):
+                    raise
+                log.info("Analytics service is not ready yet (503), waiting")
+                time.sleep(1)
 
         return False
 
