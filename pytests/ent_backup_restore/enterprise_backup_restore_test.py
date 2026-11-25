@@ -5101,10 +5101,12 @@ class EnterpriseBackupRestoreTest(EnterpriseBackupRestoreBase, NewUpgradeBaseTes
                 reps = rest_src.get_replications()
             self.backup_create()
             self.backup_cluster_validate()
-            # The load is still running, so the restored cluster also has docs written after the backup
-            self.backup_restore_validate(compare_uuid=False, seqno_compare_function="<=", allow_extra_keys=True)
+            # Finish the load first: backup_restore re-creates cbadminbucket, the user the load
+            # authenticates as, which drops the load's memcached connections
             for task in tasks:
                 task.result()
+            # The load ran past the backup, so the cluster also has docs written after it
+            self.backup_restore_validate(compare_uuid=False, seqno_compare_function="<=", allow_extra_keys=True)
         finally:
             rest_dest.delete_bucket()
 

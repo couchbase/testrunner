@@ -3835,6 +3835,12 @@ class EnterpriseBackupRestoreBase(BaseTestCase):
         for ca in trusted_cas:
             if root_ca_name and ca.get("subject", "").split("CN=")[-1] == root_ca_name:
                 return ca["pem"]
+        # The installer regenerates the certificate after renaming the node. trustedCAs lists the newest CA first and
+        # keeps the replaced CA (with no "nodes"), so [-1] is stale. Pin the CA whose "nodes" include this node.
+        node_ip = str(node.ip).strip("[]")
+        for ca in trusted_cas:
+            if any(host.rsplit(":", 1)[0].strip("[]") == node_ip for host in ca.get("nodes", [])):
+                return ca["pem"]
         return trusted_cas[-1]["pem"]
 
     def setup_multi_root_certs(self):
