@@ -151,9 +151,11 @@ class EventingCollections(EventingBaseTest):
                 self, rest, bucket_name, scope_name, allowed_col, excluded_col,
                 "eventing", runtype=self.input.param("runtype", "default"),
                 service_validator=eventing_service_validator,
-                extra_roles="eventing_manage_functions[{b}:{s}],"
-                            "data_dcp_reader[{b}],data_reader[{b}],"
-                            "data_writer[{b}]".format(b=bucket_name, s=scope_name))
+                # No bucket-wide data roles: RBAC is a union across roles, so
+                # data_dcp_reader/data_reader/data_writer[bucket] would re-grant
+                # the collection the custom role excludes.
+                extra_roles="eventing_manage_functions[{b}:{s}]".format(
+                    b=bucket_name, s=scope_name))
         finally:
             if meta_created:
                 try:

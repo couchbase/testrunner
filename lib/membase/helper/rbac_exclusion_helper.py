@@ -28,7 +28,10 @@ def verify_rbac_exclusion_syntax(test_obj, rest, bucket_name, scope_name,
                 % resp)
             return
         role_created = True
-        roles_param = "{r},data_writer[{b}]".format(r=role_name, b=bucket_name)
+        # Only the custom role grants data access. Permissions are a union
+        # across roles, so a bucket-wide data role here would re-grant the
+        # excluded collection.
+        roles_param = role_name
         if extra_roles:
             roles_param += "," + extra_roles
         rest.add_set_builtin_user(
@@ -164,12 +167,14 @@ def _verify_privilege_resolution(test_obj, rest, bucket_name, scope_name,
             try: rest.delete_builtin_user(u3)
             except Exception: pass
 
-    # 4. Scope deny beats bucket allow
+    # 4. Permissions are a union across roles: a scope deny in a custom role
+    #    does not revoke a bucket-wide grant from a built-in role. Check a
+    #    permission data_writer actually grants (data.docs!upsert).
     r4 = "excl_role_sdba_" + role_suffix
     u4 = "excl_user_sdba_" + role_suffix
     r4_created = u4_created = False
     try:
-        status, _ = rest.create_custom_role(r4, "Scope deny beats bucket allow", {
+        status, _ = rest.create_custom_role(r4, "Scope deny vs bucket allow", {
             "cluster.collection[{b}:{s}:.]".format(b=bucket_name, s=scope_name): "none",
         })
         if status:
@@ -178,15 +183,16 @@ def _verify_privilege_resolution(test_obj, rest, bucket_name, scope_name,
                 "name={u}&password=password&roles=data_writer[{b}],{r}".format(
                     u=u4, b=bucket_name, r=r4))
             u4_created = True
-            p = "cluster.collection[{b}:{s}:{c}]!write".format(
+            p = "cluster.collection[{b}:{s}:{c}].data.docs!upsert".format(
                 b=bucket_name, s=scope_name, c=excluded_col)
             res = rest.check_user_permission(u4, "password", p)
-            test_obj.assertFalse(res.get(p, True),
-                "Scope deny beats bucket allow: write to '%s' should be denied, got: %s"
-                % (excluded_col, res))
-            test_obj.log.info("Scope deny beats bucket allow check passed")
+            test_obj.assertTrue(res.get(p, False),
+                "Union across roles: data_writer[%s] should still grant upsert on "
+                "'%s' despite the custom role's scope deny, got: %s"
+                % (bucket_name, excluded_col, res))
+            test_obj.log.info("Union across roles (scope deny vs bucket allow) check passed")
     except Exception as e:
-        test_obj.log.warning("Scope deny beats bucket allow check skipped/failed: %s" % e)
+        test_obj.log.warning("Scope deny vs bucket allow check skipped/failed: %s" % e)
     finally:
         if u4_created:
             try: rest.delete_builtin_user(u4)
@@ -215,7 +221,8 @@ def _verify_privilege_resolution(test_obj, rest, bucket_name, scope_name,
             try: rest.delete_builtin_user(u5)
             except Exception: pass
 
-    # 6. Custom deny overrides built-in role grant
+    # 6. Union across roles: a collection deny inside a custom role does not
+    #    override a bucket-wide built-in grant held through another role.
     r6 = "excl_role_biconflict_" + role_suffix
     u6 = "excl_user_biconflict_" + role_suffix
     r6_created = u6_created = False
@@ -231,18 +238,18 @@ def _verify_privilege_resolution(test_obj, rest, bucket_name, scope_name,
                 "name={u}&password=password&roles=data_writer[{b}],{r}".format(
                     u=u6, b=bucket_name, r=r6))
             u6_created = True
-            p_allow = "cluster.collection[{b}:{s}:{c}]!write".format(
+            p_allow = "cluster.collection[{b}:{s}:{c}].data.docs!upsert".format(
                 b=bucket_name, s=scope_name, c=allowed_col)
-            p_deny = "cluster.collection[{b}:{s}:{c}]!write".format(
+            p_excl = "cluster.collection[{b}:{s}:{c}].data.docs!upsert".format(
                 b=bucket_name, s=scope_name, c=excluded_col)
-            res = rest.check_user_permission(u6, "password", ",".join([p_allow, p_deny]))
+            res = rest.check_user_permission(u6, "password", ",".join([p_allow, p_excl]))
             test_obj.assertTrue(res.get(p_allow, False),
-                "Custom+builtin: built-in grant on '%s' should still work, got: %s"
+                "Custom+builtin: upsert on '%s' should be granted, got: %s"
                 % (allowed_col, res))
-            test_obj.assertFalse(res.get(p_deny, True),
-                "Custom+builtin: custom deny on '%s' should override built-in grant, got: %s"
-                % (excluded_col, res))
-            test_obj.log.info("Custom deny overrides built-in role grant check passed")
+            test_obj.assertTrue(res.get(p_excl, False),
+                "Custom+builtin: data_writer[%s] should re-grant upsert on '%s' "
+                "(union across roles), got: %s" % (bucket_name, excluded_col, res))
+            test_obj.log.info("Union across roles (custom deny vs built-in grant) check passed")
     except Exception as e:
         test_obj.log.warning("Custom deny vs built-in role check skipped/failed: %s" % e)
     finally:
