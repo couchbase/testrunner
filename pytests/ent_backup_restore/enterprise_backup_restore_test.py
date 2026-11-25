@@ -5603,8 +5603,9 @@ class EnterpriseBackupRestoreTest(EnterpriseBackupRestoreBase, NewUpgradeBaseTes
         backup_client = RemoteMachineShellConnection(self.backupset.backup_host)
         # 8.1 moved the backup sub-command log under the repo directory; the helper
         # globs both the 8.0 and 8.1 locations.  Search the whole file, not just the
-        # last line, so the DCP evidence isn't missed.
-        command = "grep ' (DCP) ' {} 2>/dev/null".format(self._backup_log_path_glob())
+        # last line, so the DCP evidence isn't missed.  Match "Creating DCP stream", not
+        # " (DCP) ": the first such line precedes any stream, and pausing then stalls the backup.
+        command = "grep 'Creating DCP stream' {} 2>/dev/null".format(self._backup_log_path_glob())
         Future.wait_until(
             lambda: (bool(backup_client.execute_command(command)[0]) or backup_result.done()),
             lambda x: x is True,
