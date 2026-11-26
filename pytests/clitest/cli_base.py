@@ -1206,9 +1206,11 @@ class CliBaseTest(BaseTestCase):
         collection_names = []
         if output:
             for x in output:
-                if "_default" in x:
+                name = x.split(":name:")[1].strip()
+                # Skip _default and system collections (_mobile, _query); user collection names can't start with "_"
+                if name.startswith("_"):
                     continue
-                collection_names.append(x.split(":name:")[1].strip())
+                collection_names.append(name)
         return collection_names, error
 
     def get_scopes_id(self, scope):
