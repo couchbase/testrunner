@@ -215,6 +215,9 @@ class cbrecovery(CBRbaseclass, XDCRReplicationBaseTest):
             self.sleep(20)
         super(cbrecovery, self).tearDown()
 
+    def suite_tearDown(self):
+        pass
+
     def common_preSetup(self):
         self._load_all_buckets(self.src_master, self.gen_create, "create", 0, flag=self.flag_val)
         tasks = []
