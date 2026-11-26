@@ -414,8 +414,12 @@ class BaseRQGQueryHelper(object):
         # For ansi_joins there is an edge case where there is only 1 table name available to select and
         # this creates a join of a table against itself, very expensive and not useful at all
         if ansi_joins:
-            persistent_table_name_list = ['simple_table_1', 'simple_table_2', 'simple_table_3', 'simple_table_4',
-                                          'simple_table_10']
+            # table_map is already this run's actual tables (every call site passes it in), so
+            # this stays correct regardless of how many buckets the run created or whether the
+            # MySQL shadow database was freshly reset. Fall back to the fixed list only if table_map
+            # somehow has no simple_table entries at all.
+            persistent_table_name_list = [t for t in table_name_list if t.startswith("simple_table")] or \
+                ['simple_table_1', 'simple_table_2', 'simple_table_3', 'simple_table_4', 'simple_table_10']
         prev_table_list = []
         standard_tokens = ["INNER JOIN", "LEFT JOIN"]
         new_sub_query = ""
@@ -457,8 +461,14 @@ class BaseRQGQueryHelper(object):
                         join_list = re.split('INNER JOIN|LEFT JOIN', new_sub_query)
                         join_bucket = join_list[0].strip().split(" ")[0]
                         if table_name == join_bucket:
-                            new_table_name_list =list(set(persistent_table_name_list) - {table_name})
-                            table_name = random.choice(new_table_name_list)
+                            other_tables = list(set(persistent_table_name_list) - {table_name})
+                            if not other_tables:
+                                # Only one table exists in this run; a self-join is unavoidable here,
+                                # not merely un-skipped -- there is no other table to join against.
+                                print("WARNING: ansi_joins self-join unavoidable, only one table "
+                                      "({0}) available in this run".format(table_name))
+                                other_tables = [table_name]
+                            table_name = random.choice(other_tables)
                             table_name_alias = table_map[table_name_list[0]]["alias_name"]+self._random_alphabet_string()
                             use_table_entry = True
                 data = token

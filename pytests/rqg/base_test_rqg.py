@@ -1529,7 +1529,11 @@ class BaseRQGTests(BaseTestCase):
 
     def _initialize_n1ql_helper(self):
         use_engine = random.randint(1, 100)
-        if use_engine <= 20 and not self.use_analytics:
+        # A job that sets use_rest or use_sdk keeps that engine instead of a random one
+        engine_set_by_job = "use_rest" in self.input.test_params or "use_sdk" in self.input.test_params
+        if engine_set_by_job:
+            self.log.info("Query engine set by the job: use_rest={0}, use_sdk={1}".format(self.use_rest, self.use_sdk))
+        elif use_engine <= 20 and not self.use_analytics:
             self.use_sdk = True
         # cbq -s cannot carry a txid, so every statement of a transaction would autocommit
         elif use_engine <= 40 and not self.use_analytics and not self.use_txns:
