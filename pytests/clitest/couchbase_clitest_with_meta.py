@@ -1,6 +1,7 @@
 import copy, json, os, random
 import string, re, time, sys
 
+import crc32
 from ep_mc_bin_client import MemcachedClient, MemcachedError
 from TestInput import TestInputSingleton
 from clitest.cli_base import CliBaseTest
@@ -35,7 +36,8 @@ class CouchbaseCliTestWithMeta(CliBaseTest):
         mc = MemcachedClient(self.master.ip, 11210)
         mc.sasl_auth_plain('Administrator', 'password')
         mc.bucket_select('standard_bucket0')
-        mc.vbucketId = 903
+        # The key's vBucket depends on the count: 1024 on couchstore (903), 128 on magma
+        mc.vbucketId = crc32.crc32_hash('test_with_meta') & (len(rest.get_vbuckets('standard_bucket0')) - 1)
 
         self.log.info("Start to test")
         mc.setWithMeta('test_with_meta', 'value', 0, 0, 0x1234000000000001, 1)
