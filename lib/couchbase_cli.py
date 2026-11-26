@@ -12,12 +12,14 @@ class CouchbaseCLI:
 
     def bucket_create(self, name, bucket_type, quota,
                       eviction_policy, replica_count, enable_replica_indexes,
-                      priority, enable_flush, wait, admin_tools_package=False):
+                      priority, enable_flush, wait, admin_tools_package=False, storage_backend=None):
         options = self._get_default_options()
         if name is not None:
             options += " --bucket " + name
         if bucket_type is not None:
             options += " --bucket-type " + bucket_type
+        if storage_backend is not None:
+            options += " --storage-backend " + storage_backend
         if quota is not None:
             options += " --bucket-ramsize " + str(quota)
         if eviction_policy is not None:

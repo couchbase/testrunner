@@ -1650,6 +1650,8 @@ class CouchbaseCliTest(CliBaseTest, NewUpgradeBaseTest):
         expect_error = self.input.param("expect-error")
         error_msg = self.input.param("error-msg", "")
         init_bucket_type = self.input.param("init-bucket-type", None)
+        # Views (and view compaction) need couchstore, and new buckets default to magma
+        init_bucket_storage_backend = self.input.param("init-bucket-storage-backend", None)
 
         server = copy.deepcopy(self.servers[0])
 
@@ -1665,7 +1667,8 @@ class CouchbaseCliTest(CliBaseTest, NewUpgradeBaseTest):
             if init_bucket_type is not None:
                 _, _, success = cli.bucket_create(bucket_name, init_bucket_type, 256, None, None, None, None,
                                                   None, None,
-                                                  admin_tools_package=self.admin_tools_package)
+                                                  admin_tools_package=self.admin_tools_package,
+                                                  storage_backend=init_bucket_storage_backend)
                 self.assertTrue(success, "Bucket not created during test setup")
 
         cli = CouchbaseCLI(server, username, password)
