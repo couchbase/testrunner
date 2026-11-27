@@ -34,6 +34,7 @@ from pytests.fts.fts_base import QUERY
 from pytests.security.ntonencryptionBase import ntonencryptionBase
 from pytests.security.x509_multiple_CA_util import x509main
 from scripts.install import InstallerJob
+from scripts import install_utils
 from builds.build_query import BuildQuery
 from query_tests_helper import QueryHelperTests
 from couchbase_helper.tuq_generators import JsonGenerator
@@ -562,8 +563,18 @@ class NewUpgradeBaseTest(BaseTestCase):
             info = remote.extract_remote_info()
         edition = self._upgrade_edition()
         build_repo = CB_REPO
-        if version[:5] in CB_RELEASE_BUILDS.keys():
-            build_repo = CB_REPO + CB_VERSION_NAME[version[:3]] + "/"
+        # Toy builds are published under a "toybuilds/<build_number>/" directory
+        # instead of the release codename directory. When a toybuild URL is
+        # supplied, point the repo at that directory so the build name is
+        # constructed exactly as usual but downloaded from the toybuild path.
+        toybuild_upgrade_url = self.input.param('toybuild_upgrade_url', None)
+        if toybuild_upgrade_url:
+            build_repo = install_utils.get_toybuild_repo(toybuild_upgrade_url, version)
+            self.log.info("Using toybuild repo %s for upgrade version %s"
+                          % (build_repo, version))
+        elif version[:5] in CB_RELEASE_BUILDS.keys():
+            if version[:3] in CB_VERSION_NAME:
+                build_repo = CB_REPO + CB_VERSION_NAME[version[:3]] + "/"
         builds, changes = BuildQuery().get_all_builds(version=version, timeout=self.wait_timeout * 5, \
                                                       deliverable_type=info.deliverable_type,
                                                       architecture_type=info.architecture_type, \

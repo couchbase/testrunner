@@ -49,6 +49,7 @@ class EventingUpgrade(NewUpgradeBaseTest, EventingBaseTest):
         self.bucket_ram_mb = 100
         self.travel_sample_ram_mb = 300
         self.fts_quota_mb = 1024
+        self.eventing_quota_mb = EVENTING_QUOTA
         self.during_upgrade_src_bucket_name = self.input.param('during_upgrade_src_bucket_name', 'eventing_during_upgrade_src')
         self.during_upgrade_dst_bucket_name = self.input.param('during_upgrade_dst_bucket_name', 'eventing_during_upgrade_dst')
         self.n1ql_bucket_name = self.input.param('n1ql_op_dst', 'n1ql_op_dst')
@@ -71,6 +72,8 @@ class EventingUpgrade(NewUpgradeBaseTest, EventingBaseTest):
         self.kill_eventing_producer = self.input.param("kill_eventing_producer", False)
         self.failover_type = self.input.param("failover_type", "hard")
         self.recovery_type = self.input.param("recovery_type", "delta")
+        # True when the cluster is upgraded in place (no spare nodes join the cluster)
+        self.in_place_upgrade = False
         self.rebalance_settle_time = self.input.param("sleep_before_rebalance", 60)
         # FTS setup
         self.fts_index_name = self.input.param("fts_index_name", "travel_sample_test")
@@ -251,19 +254,31 @@ class EventingUpgrade(NewUpgradeBaseTest, EventingBaseTest):
 
         - "out": rebalances the failed node OUT and a new-version node IN
           (plain failover, no recovery).
-        - "delta"/"full": adds the node back with delta/full recovery, then
-          swaps it for a new-version node.
+        - "delta"/"full": 3-node rolling in-place upgrade, no spare nodes.
+          Each non-master node is failed over, upgraded and recovered; then the
+          master moves to an upgraded node and the old master is failed over,
+          upgraded and recovered.
 
         Fails over per failover_type (hard/graceful) in all cases.
         """
-        # Pre-upgrade: install old + new versions, set up cluster, deploy handlers
-        self._install_and_setup_online_cluster()
+        # Pre-upgrade: install old (+ new on spares for "out"), set up cluster, deploy handlers
+        if self.recovery_type == "out":
+            self._install_and_setup_online_cluster()
+        else:
+            # In-place rolling upgrade: eventing on all 3 nodes so eventing stays
+            # available while any one node is failed over / being upgraded.
+            self.in_place_upgrade = True
+            self._install_and_setup_online_cluster(
+                install_spares=False,
+                services="kv,index,n1ql,eventing-kv,fts,eventing-kv,cbas,eventing")
         self._create_upgrade_buckets()
         self._load_pre_upgrade_data()
         self._deploy_pre_upgrade_handlers()
         self.print_eventing_stats_from_all_eventing_nodes()
+        self._log_memory_quotas("before upgrade")
         # Online upgrade: failover eventing node, recover it, then swap to new version
         self._perform_online_upgrade_with_failover(recovery_type=self.recovery_type)
+        self._log_memory_quotas("right after upgrade")
         self._kill_eventing_producer_if_configured()
         # Post-upgrade infra
         self._enable_tls_if_configured()
@@ -273,6 +288,7 @@ class EventingUpgrade(NewUpgradeBaseTest, EventingBaseTest):
         self._verify_n2n_crl_revoke_post_upgrade()
         self._verify_pre_upgrade_handlers_survived()
         self._set_memory_quotas()
+        self._log_memory_quotas("after post-upgrade quota re-assert")
         # Post-upgrade features: collections, travel-sample, FTS, analytics, new handlers
         self._create_event_scope_collections()
         self._load_travel_sample_post_upgrade()
@@ -494,6 +510,31 @@ class EventingUpgrade(NewUpgradeBaseTest, EventingBaseTest):
     def _ns(self, bucket, collection, scope=None):
         return "{0}.{1}.{2}".format(bucket, scope or self.event_scope_name, collection)
 
+    def _log_memory_quotas(self, label):
+        """Log the live service memory quotas from pools/default, the per-node
+        sum (based on the services each node runs) and the cluster total."""
+        pools = RestConnection(self.master).get_pools_default()
+        quota_keys = {
+            'kv': 'memoryQuota',
+            'index': 'indexMemoryQuota',
+            'fts': 'ftsMemoryQuota',
+            'cbas': 'cbasMemoryQuota',
+            'eventing': 'eventingMemoryQuota',
+        }
+        quotas = {svc: pools.get(key, 0) for svc, key in quota_keys.items()}
+        log.info("=== Memory quotas [{0}] === KV={1}, Index={2}, FTS={3}, CBAS={4}, Eventing={5} (MB)".format(
+            label, quotas['kv'], quotas['index'], quotas['fts'], quotas['cbas'], quotas['eventing']))
+        cluster_total = 0
+        for node in pools.get('nodes', []):
+            services = node.get('services', [])
+            node_total = sum(quotas[svc] for svc in quotas if svc in services)
+            cluster_total += node_total
+            log.info("    {0} {1} (version {2}): {3} MB of {4} MB RAM".format(
+                node.get('hostname'), sorted(services), node.get('version'),
+                node_total, node.get('memoryTotal', 0) // (1024 * 1024)))
+        log.info("    Cluster total of service quotas [{0}]: {1} MB".format(label, cluster_total))
+        return quotas, cluster_total
+
     def _set_memory_quotas(self):
         """Set explicit service memory quotas right after cluster setup, before
         any buckets exist, so auto-detected quotas don't over-commit RAM on small
@@ -512,7 +553,7 @@ class EventingUpgrade(NewUpgradeBaseTest, EventingBaseTest):
             'indexMemoryQuota': INDEX_QUOTA,
             'ftsMemoryQuota': self.fts_quota_mb,
             'cbasMemoryQuota': CBAS_QUOTA,
-            'eventingMemoryQuota': EVENTING_QUOTA,
+            'eventingMemoryQuota': self.eventing_quota_mb,
         }
         for service, mb in quotas.items():
             log.info("Setting {0} = {1}MB".format(service, mb))
@@ -522,7 +563,7 @@ class EventingUpgrade(NewUpgradeBaseTest, EventingBaseTest):
             else:
                 log.info("Successfully set {0} = {1}MB".format(service, mb))
         log.info("Service memory quotas set: KV={0}, Index={1}, FTS={2}, CBAS={3}, Eventing={4}".format(
-            kv_quota, INDEX_QUOTA, self.fts_quota_mb, CBAS_QUOTA, EVENTING_QUOTA))
+            kv_quota, INDEX_QUOTA, self.fts_quota_mb, CBAS_QUOTA, self.eventing_quota_mb))
 
     def _create_upgrade_buckets(self):
         """Create all buckets needed by the upgrade test (quotas already set)."""
@@ -1203,12 +1244,16 @@ class EventingUpgrade(NewUpgradeBaseTest, EventingBaseTest):
     # Private helpers — online upgrade only
     ###########################################################################
 
-    def _install_and_setup_online_cluster(self):
-        """Install old version on first N nodes, new version on next N spare nodes, form cluster."""
+    def _install_and_setup_online_cluster(self, install_spares=True,
+                                          services="kv,index,n1ql-kv,eventing-kv,fts,cbas"):
+        """Install old version on first N nodes, new version on next N spare nodes, form cluster.
+        install_spares=False skips the spare nodes (in-place upgrade on the original nodes).
+        services: per-node service string ("-" separates nodes)."""
         self._install(self.servers[:self.nodes_init])
-        self.initial_version = self.upgrade_version
-        self._install(self.servers[self.nodes_init:self.num_servers])
-        self._form_cluster_low_quota(self.servers[:self.nodes_init], "kv,index,n1ql-kv,eventing-kv,fts,cbas")
+        if install_spares:
+            self.initial_version = self.upgrade_version
+            self._install(self.servers[self.nodes_init:self.num_servers])
+        self._form_cluster_low_quota(self.servers[:self.nodes_init], services)
 
     def _eventing_background_load_loop(self, duration_secs=900, sleep_secs=30):
         bucket = self.during_upgrade_src_bucket[0]
@@ -1268,6 +1313,7 @@ class EventingUpgrade(NewUpgradeBaseTest, EventingBaseTest):
     def _perform_online_upgrade_with_failover(self, recovery_type="out"):
         """Failover the eventing node during upgrade, then recover or rebalance out."""
         load_thread = self._start_eventing_background_load()
+        # services = spare-node services for recovery_type "out" only; delta/full upgrade in place and keep their original services.
         self.online_upgrade_with_failover(
             services=["kv,index,n1ql", "kv,eventing", "kv,fts,cbas"],
             recovery_type=recovery_type)
@@ -1375,15 +1421,13 @@ class EventingUpgrade(NewUpgradeBaseTest, EventingBaseTest):
                 raise
 
     def online_upgrade_with_failover(self, services=None, recovery_type="out"):
-        """Upgrade the cluster but remove the eventing node via FAILOVER.
-        Swap the fts/cbas node mixed-version, fail the eventing node over, then
-        per recovery_type rebalance it out or add it back (delta/full); master last.
+        """Upgrade the cluster using FAILOVER, per recovery_type:
+          - out: swap the fts/cbas node mixed-version, fail the eventing node
+            over, rebalance it out and rebalance in the new-version spare node;
+            master is swapped last. Needs spare nodes (servers >= 2 * nodes_init).
+          - delta/full: rolling in-place upgrade of the original nodes only (no
+            spares), see online_upgrade_failover_in_place().
         """
-        servers_in = self.servers[self.nodes_init:self.num_servers]
-        old_master, old_eventing, old_ftscbas = (self.servers[0], self.servers[1], self.servers[2])
-        new_master, new_eventing, new_ftscbas = (servers_in[0], servers_in[1], servers_in[2])
-        svc_master, svc_eventing, svc_ftscbas = (services[0], services[1], services[2])
-
         graceful = (self.failover_type == "graceful")
         self.assertIn(self.failover_type, ("hard", "graceful"),
                       "failover_type must be 'hard' or 'graceful', got {0}".format(self.failover_type))
@@ -1393,6 +1437,15 @@ class EventingUpgrade(NewUpgradeBaseTest, EventingBaseTest):
         self.sleep(self.sleep_time)
         status, content = ClusterOperationHelper.find_orchestrator(self.master)
         self.assertTrue(status, msg="Unable to find orchestrator: {0}:{1}".format(status, content))
+
+        if recovery_type in ("delta", "full"):
+            self.online_upgrade_failover_in_place(recovery_type=recovery_type, graceful=graceful)
+            return
+
+        servers_in = self.servers[self.nodes_init:self.num_servers]
+        old_master, old_eventing, old_ftscbas = (self.servers[0], self.servers[1], self.servers[2])
+        new_master, new_eventing, new_ftscbas = (servers_in[0], servers_in[1], servers_in[2])
+        svc_master, svc_eventing, svc_ftscbas = (services[0], services[1], services[2])
 
         active_nodes = list(self.servers[:self.nodes_init])
 
@@ -1418,31 +1471,13 @@ class EventingUpgrade(NewUpgradeBaseTest, EventingBaseTest):
         self._wait_for_failover_complete(rest, old_eventing.ip)
         self.sleep(30, "Settling after failover of eventing node")
 
-        # --- Step 3: recover the node or rebalance it out ---
-        if recovery_type in ("delta", "full"):
-            otp = self._get_otp_node(rest, old_eventing.ip)
-            self.assertTrue(otp, "Could not find otpNode for failed-over node {0}".format(old_eventing.ip))
-            log.info("Failover upgrade: {0} recovery + add-back of {1}".format(
-                recovery_type, old_eventing.ip))
-            rest.set_recovery_type(otpNode=otp, recoveryType=recovery_type)
-            rest.add_back_node(otpNode=otp)
-            #On add-back eventing auto-resumes the deployed function &ns server rejects the eventing rebalance which is expected while the resume is in flight.
-            self.sleep(60, "Letting eventing auto-resume settle after add-back")
-            # Rebalance to finalize the recovery; the node rejoins (still old version).
-            self._rebalance_eventing_retry(active_nodes, [], [])
-            # Now swap the recovered old-version eventing node for the new-version one.
-            log.info("Failover upgrade: swap recovered eventing node {0} -> {1}".format(
-                old_eventing.ip, new_eventing.ip))
-            self._rebalance_eventing_retry(active_nodes, [new_eventing], [old_eventing], services=[svc_eventing])
-            active_nodes.remove(old_eventing)
-            active_nodes.append(new_eventing)
-        else:
-            log.info("Failover upgrade: rebalance out failed eventing node {0}".format(old_eventing.ip))
-            self._rebalance_eventing_retry(active_nodes, [], [old_eventing])
-            active_nodes.remove(old_eventing)
-            log.info("Failover upgrade: rebalance in new-version eventing node {0}".format(new_eventing.ip))
-            self._rebalance_eventing_retry(active_nodes, [new_eventing], [], services=[svc_eventing])
-            active_nodes.append(new_eventing)
+        # --- Step 3: rebalance the failed node out, new-version eventing node in ---
+        log.info("Failover upgrade: rebalance out failed eventing node {0}".format(old_eventing.ip))
+        self._rebalance_eventing_retry(active_nodes, [], [old_eventing])
+        active_nodes.remove(old_eventing)
+        log.info("Failover upgrade: rebalance in new-version eventing node {0}".format(new_eventing.ip))
+        self._rebalance_eventing_retry(active_nodes, [new_eventing], [], services=[svc_eventing])
+        active_nodes.append(new_eventing)
 
         # --- Step 4: swap the old master out last ---
         # Move the test's orchestrator handle off the old master before removing it.
@@ -1463,6 +1498,80 @@ class EventingUpgrade(NewUpgradeBaseTest, EventingBaseTest):
                 self.log.info("Failover upgrade complete — orchestrator is {0}".format(node.ip))
                 break
 
+    def online_upgrade_failover_in_place(self, recovery_type="delta", graceful=False):
+        """Rolling in-place upgrade on the original nodes only (no spare nodes),
+        modelled on eventing_old_upgrade.online_upgrade_graceful_failover_delta_recovery:
+          1. failover -> upgrade -> recover every non-master node, one at a time
+          2. move the master handle to an upgraded node
+          3. failover -> upgrade -> recover the previous master
+        """
+        cluster_nodes = list(self.servers[:self.nodes_init])
+        old_master = self.master
+        non_master_nodes = [n for n in cluster_nodes if n.ip != old_master.ip]
+        for node in non_master_nodes:
+            self._failover_upgrade_recover_node(node, cluster_nodes, recovery_type, graceful)
+        # Change master to an already-upgraded node before taking the old master down.
+        self._switch_master(non_master_nodes[0])
+        log.info("In-place upgrade: master switched {0} -> {1}".format(old_master.ip, self.master.ip))
+        self._failover_upgrade_recover_node(old_master, cluster_nodes, recovery_type, graceful)
+
+        # Discover the actual orchestrator on the fully-upgraded cluster
+        status, content = ClusterOperationHelper.find_orchestrator(self.master)
+        self.assertTrue(status, msg="Unable to find orchestrator after in-place upgrade: {0}:{1}".format(
+            status, content))
+        for node in cluster_nodes:
+            if content.find(node.ip) >= 0:
+                self._switch_master(node)
+                self.log.info("In-place failover upgrade complete — orchestrator is {0}".format(node.ip))
+                break
+
+    def _failover_upgrade_recover_node(self, node, cluster_nodes, recovery_type, graceful):
+        """Failover one node, upgrade it in place, recover it (delta/full) and rebalance."""
+        # cluster.failover()/rebalance() send REST calls to the first server in the list,
+        # so keep the current (healthy) master first.
+        active_nodes = [self.master] + [n for n in cluster_nodes if n.ip != self.master.ip]
+
+        # --- failover ---
+        log.info("In-place upgrade: {0} failover of {1}".format(self.failover_type, node.ip))
+        try:
+            self.cluster.failover(active_nodes, failover_nodes=[node], graceful=graceful)
+        except Exception as e:
+            # A hard failover's REST call can time out (120s) while the failover is
+            # still running on the server; wait for it below instead of failing.
+            if graceful:
+                raise
+            log.warning("Hard failover call for {0} timed out, waiting for it to finish: {1}".format(node.ip, e))
+        rest = RestConnection(self.master)
+        if graceful:
+            # Graceful failover is async; wait for it to finish before upgrading.
+            rest.monitorRebalance()
+        self._wait_for_failover_complete(rest, node.ip, timeout=900)
+        self.sleep(30, "Settling after failover of {0}".format(node.ip))
+
+        # --- upgrade the same node in place ---
+        log.info("In-place upgrade: upgrading {0} to {1}".format(node.ip, self.upgrade_version))
+        upgrade_result = self._upgrade(self.upgrade_version, node)
+        output = upgrade_result[0] if upgrade_result else []
+        if "You have successfully installed Couchbase Server." not in output:
+            self.fail("In-place upgrade of node {0} failed".format(node.ip))
+        # _upgrade() repoints self.rest at the upgraded node; restore the master handles.
+        self._switch_master(self.master)
+
+        # --- recovery + add back + rebalance ---
+        rest = RestConnection(self.master)
+        otp = self._get_otp_node(rest, node.ip)
+        self.assertTrue(otp, "Could not find otpNode for failed-over node {0}".format(node.ip))
+        log.info("In-place upgrade: add-back + {0} recovery of {1}".format(recovery_type, node.ip))
+        # Same order as upgrade_tests.failover_add_back / upgrade_gsi: reAddNode, then setRecoveryType.
+        rest.add_back_node(otpNode=otp)
+        self.assertTrue(rest.set_recovery_type(otpNode=otp, recoveryType=recovery_type),
+                        "Failed to set {0} recovery for {1}".format(recovery_type, node.ip))
+        # On add-back eventing auto-resumes deployed functions and ns_server rejects the
+        # rebalance while that is in flight; _rebalance_eventing_retry handles it.
+        self.sleep(60, "Letting eventing auto-resume settle after add-back")
+        self._rebalance_eventing_retry(active_nodes, [], [])
+        log.info("In-place upgrade: {0} recovered on {1}".format(node.ip, self.upgrade_version))
+
     def _switch_master(self, server):
         """Point self.master and REST connections to a new orchestrator node."""
         self.master = server
@@ -1480,7 +1589,12 @@ class EventingUpgrade(NewUpgradeBaseTest, EventingBaseTest):
         self.server = self.master
         # Re-create FTSCallable so its internal CouchbaseCluster.__master_node
         # points to a live node, not the old master that was rebalanced out.
-        active_servers = self.servers[self.nodes_init:self.num_servers]
+        # In-place (delta/full failover) upgrades use no spare nodes, so the
+        # original nodes are still the live cluster.
+        if self.in_place_upgrade:
+            active_servers = self.servers[:self.nodes_init]
+        else:
+            active_servers = self.servers[self.nodes_init:self.num_servers]
         self.fts_callable = FTSCallable(nodes=active_servers, es_validate=False)
         # Refresh bucket objects so KV operations use metadata from the new cluster.
         self.buckets = RestConnection(self.master).get_buckets()
