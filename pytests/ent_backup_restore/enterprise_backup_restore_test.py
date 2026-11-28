@@ -3096,7 +3096,8 @@ class EnterpriseBackupRestoreTest(EnterpriseBackupRestoreBase, NewUpgradeBaseTes
         2. Creates a backupset on the backup host
         3. Initiates a backup - while backup is going on kills and restarts
            erlang process
-        4. Validates backup output
+        4. Validates the backup fails, then resumes it with --resume and
+           validates it completes
         """
         gen = BlobGenerator("ent-backup", "ent-backup-", self.value_size, end=self.num_items)
         self._load_all_buckets(self.master, gen, "create", 0)
@@ -3114,10 +3115,21 @@ class EnterpriseBackupRestoreTest(EnterpriseBackupRestoreBase, NewUpgradeBaseTes
         conn.kill_erlang()
         conn.start_couchbase()
         output = backup_result.result(timeout=200)
-        self.assertTrue(self._check_output("Backup completed successfully", output),
-                        "Backup failed with erlang crash and restart within 180 seconds")
-        self.log.info("Backup succeeded with erlang crash and restart within 180 seconds")
+        # Killing erlang also stops memcached, so the running backup fails (expected, MB-72737)
+        self.assertTrue(self._check_output("DCP stream closed unexpectedly", output),
+                        "Backup didn't fail with 'DCP stream closed unexpectedly' after the erlang crash")
+        self.log.info("Backup failed as expected after the erlang crash")
         conn.disconnect()
+        # Resume the failed backup once the node and its buckets are back
+        if not RestHelper(RestConnection(self.backupset.cluster_host)).is_ns_server_running():
+            self.fail("Server failed to start after the erlang crash")
+        NodeHelper.wait_warmup_completed([self.backupset.cluster_host],
+                                         [bucket.name for bucket in self.buckets])
+        self.backupset.resume = True
+        output, _ = self.backup_cluster()
+        self.assertTrue(self._check_output("Backup completed successfully", output),
+                        "Backup didn't complete with --resume after the erlang crash")
+        self.log.info("Backup completed with --resume after the erlang crash")
 
     def test_backup_with_couchbase_stop_and_start(self):
         """
