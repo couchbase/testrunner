@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 
 import base64
+import copy
 import gzip
 from http.client import BadStatusLine
 import os
@@ -607,6 +608,16 @@ class StoppableThreadWithResult(Thread):
         return self._return
 
 
+def _xunit_params(test_params):
+    """Test params as the ',key=value' suffix appended to xunit test names."""
+    params = ''
+    if test_params:
+        for key, value in list(test_params.items()):
+            if key and value:
+                params += "," + str(key) + "=" + str(value)
+    return params
+
+
 def runtests(names, options, arg_i, arg_p, runtime_test_params):
     log.info("\nNumber of tests initially selected before GROUP filters: " + str(len(names)))
     BEFORE_SUITE = "suite_setUp"
@@ -707,6 +718,20 @@ def runtests(names, options, arg_i, arg_p, runtime_test_params):
         TestInputSingleton.input.test_params["logs_folder"] = logs_folder
         print("Test Input params:")
         print((TestInputSingleton.input.test_params))
+        report_prefix = "{0}{2}report-{1}".format(os.path.dirname(logs_folder), str_time, os.sep)
+        # Record this test as failed before running it. If the process dies
+        # mid-test (remote_util SIGKILLs it when SSH retries run out, OOM
+        # killer, ...) this is the report left on disk, so the job shows a
+        # failure instead of no results at all, which Jenkins/Greenboard
+        # report as a 0/0 PASS. The write after the test overwrites it.
+        inflight_xunit = copy.deepcopy(xunit)
+        inflight_xunit.add_test(name=name, status='fail', time=0,
+                                errorType='membase.error',
+                                errorMessage="Test did not complete: the testrunner "
+                                             "process exited before the result was "
+                                             "recorded. See the test logs.",
+                                params=_xunit_params(TestInputSingleton.input.test_params))
+        inflight_xunit.write(report_prefix)
         if "get-coredumps" in TestInputSingleton.input.test_params:
             if TestInputSingleton.input.param("get-coredumps", True):
                 clear_old_core_dumps(TestInputSingleton.input, logs_folder)
@@ -766,11 +791,7 @@ def runtests(names, options, arg_i, arg_p, runtime_test_params):
 
         # Concat params to test name
         # To make tests more readable
-        params = ''
-        if TestInputSingleton.input.test_params:
-            for key, value in list(TestInputSingleton.input.test_params.items()):
-                if key and value:
-                    params += "," + str(key) + "=" + str(value)
+        params = _xunit_params(TestInputSingleton.input.test_params)
 
         base_tear_down_run = TestInputSingleton.input.param(
             'teardown_run', False)
@@ -812,7 +833,7 @@ def runtests(names, options, arg_i, arg_p, runtime_test_params):
             last_case_fail = False
             xunit.add_test(name=name, time=time_taken, params=params)
             results.append({"result": "pass", "name": name, "time": time_taken})
-        xunit.write("{0}{2}report-{1}".format(os.path.dirname(logs_folder), str_time, os.sep))
+        xunit.write(report_prefix)
         xunit.print_summary()
         print(("testrunner logs, diags and results are available under {0}".format(logs_folder)))
         case_number += 1
@@ -851,8 +872,13 @@ def runtests(names, options, arg_i, arg_p, runtime_test_params):
                 try:
                     t._stop()
                 except Exception as e:
-                    print("Unable to stop hung thread, killing python process")
-                    os.kill(os.getpid(), signal.SIGKILL)
+                    # Every result is already on disk. Exit without waiting on
+                    # the hung thread, with status 0 as before: a SIGKILL here
+                    # would make watcher() report the run as killed.
+                    print("Unable to stop hung thread, exiting python process")
+                    sys.stdout.flush()
+                    sys.stderr.flush()
+                    os._exit(0)
 
     if "makefile" in TestInputSingleton.input.test_params:
         # print out fail for those tests which failed and do sys.exit() error code
@@ -1095,7 +1121,11 @@ def watcher():
         try:
             p.join()
             rc = p.exitcode
-            if rc > 0:
+            if rc is not None and rc < 0:
+                # Negative exitcode means the child was killed by signal -rc
+                log.error("TestRunner: test process was killed by signal {0}".format(-rc))
+                rc = 128 - rc
+            if rc:
                 sys.exit(rc)
         except KeyboardInterrupt:
             log.error('KeyBoardInterrupt')
@@ -1105,7 +1135,16 @@ def watcher():
         if child == 0:
             main() # child runs test
         try:
-            rc = os.waitpid(child, 0)[1] //256 # exit status is the high order byte of second member of the tuple
+            status = os.waitpid(child, 0)[1]
+            if os.WIFSIGNALED(status):
+                # e.g. remote_util SIGKILLs the process when SSH retries run
+                # out. Report that as a failure (128+signal, like the shell)
+                # instead of status // 256 == 0, which looked like success.
+                log.error("TestRunner: test process {0} was killed by signal {1}"
+                          .format(child, os.WTERMSIG(status)))
+                rc = 128 + os.WTERMSIG(status)
+            else:
+                rc = os.WEXITSTATUS(status)
             if rc > 0:
                 sys.exit( rc )
         except KeyboardInterrupt:
