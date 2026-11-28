@@ -353,24 +353,44 @@ fi
 
 set -x
 ${py_executable} testrunner.py -i /tmp/testexec.$$.ini -c ${confFile} -p ${parameters} ${rerun_params}
+testrunner_rc=$?
 set +x
+echo "testrunner exit code: ${testrunner_rc}"
 
-fails=`cat $WORKSPACE/logs/*/*.xml | grep 'testsuite errors' | awk '{split($3,s1,"=");print s1[2]}' | sed s/\"//g | awk '{s+=$1} END {print s}'`
+# Sum one attribute over every <testsuite> in the per-run reports. Match the
+# attribute by name: python >= 3.8 minidom keeps insertion order
+# (<testsuite name=.. errors=.. failures=.. tests=..>), so the old
+# "grep 'testsuite errors'" plus positional awk fields never matched and
+# fails/total_tests were always empty.
+sum_testsuite_attr() {
+  cat $WORKSPACE/logs/*/*.xml 2>/dev/null | grep -o '<testsuite [^>]*' \
+    | grep -o " $1=\"[0-9]*\"" | grep -o '[0-9][0-9]*' \
+    | awk '{s+=$1} END {print s+0}'
+}
 
-trimmed_fails=$(echo "$fails" | tr -d '[:space:]')
-if [ -z "$trimmed_fails" ]; then
-  fails=0
-else
-  fails=$trimmed_fails
-fi
-
+fails=$(sum_testsuite_attr errors)
 echo fails is $fails
-total_tests=`cat $WORKSPACE/logs/*/*.xml | grep 'testsuite errors' | awk '{split($6,s1,"=");print s1[2]}' | sed s/\"//g |awk '{s+=$1} END {print s}'`
+total_tests=$(sum_testsuite_attr tests)
 echo $total_tests
 echo Desc1: $version_number - $desc2 - $os \($(( $total_tests - $fails ))/$total_tests\)
+
+# No report at all means testrunner died before recording any test (crash,
+# killed, bad ini/conf, nothing selected). Jenkins publishes that as an empty
+# SUCCESS, which Greenboard shows as a 0/0 PASS, so fail the build instead
+# (after reruns and cleanup below have run).
+no_test_results=false
+if [ "$total_tests" -eq 0 ]; then
+  no_test_results=true
+  echo "ERROR: testrunner recorded no test results (exit code ${testrunner_rc}); this build will be marked as failed"
+fi
 if [ ${rerun_job} == true ]; then
   echo "${py_executable} scripts/rerun_jobs.py ${version_number} --executor_jenkins_job --run_params=${parameters}"
   ${py_executable} scripts/rerun_jobs.py ${version_number} --executor_jenkins_job --run_params=${parameters} || true
 fi
 
 cleanup_workspace
+
+if [ "$no_test_results" = true ]; then
+  echo "Failing the build: no test results were recorded, not reporting 0/0 as a pass"
+  exit 1
+fi

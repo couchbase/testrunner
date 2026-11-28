@@ -2974,6 +2974,9 @@ class OnPremBaseTestCase(unittest.TestCase):
                           .format(service_type))
         else:
             lst = []
+            # raw IPs that could not be mapped to an ini server, so the
+            # (slow, SSH based) lookup is not repeated for every ini server
+            unmapped_ips = set()
             for server_info in self.services_map[service_type]:
                 tokens = server_info.rsplit(":", 1)
                 ip = tokens[0]
@@ -3003,26 +3006,48 @@ class OnPremBaseTestCase(unittest.TestCase):
                                     node.status.pod_ip == server.ip:
                                 ip = node.status.pod_ip
                                 break
-                    elif ".com" in server.ip and not ip.endswith(".com"):
-                        node = TestInputServer()
-                        node.ip = ip
-                        """ match node.ip to server in ini file to get correct credential """
-                        for server in servers:
-                            shell = RemoteMachineShellConnection(server)
-                            ips = shell.get_ip_address()
-                            if node.ip in ips:
-                                node.ssh_username = server.ssh_username
-                                node.ssh_password = server.ssh_password
+                    elif ".com" in server.ip and not ip.endswith(".com") \
+                            and ip not in unmapped_ips:
+                        """ The cluster reports a raw IP (e.g. a node's private
+                            IP on AWS) but the ini uses hostnames. Find the ini
+                            server that owns the IP and use its ini address.
+                            Don't SSH to the raw IP itself: it need not be
+                            routable from here, and an SSH failure kills
+                            testrunner (see ssh_connect_with_retries). """
+                        owner = None
+                        for candidate in servers:
+                            if candidate.dummy:
+                                continue
+                            shell = RemoteMachineShellConnection(candidate)
+                            try:
+                                ips = shell.get_ip_address() or []
+                            finally:
+                                shell.disconnect()
+                            if ip in ips:
+                                owner = candidate
                                 break
-                        if node.ssh_username == "" or node.ssh_username == '\n':
+                        if owner:
+                            self.log.info("convert IP: {0} to ini host: {1}"
+                                          .format(ip, owner.ip))
+                            ip = owner.ip
+                        else:
+                            node = TestInputServer()
+                            node.ip = ip
                             node.ssh_username = servers[0].ssh_username
                             node.ssh_password = servers[0].ssh_password
-                        shell = RemoteMachineShellConnection(node)
-                        hostname = shell.get_full_hostname()
-                        self.log.info("convert IP: {0} to hostname: {1}" \
-                                      .format(ip, hostname))
-                        ip = hostname
-                        shell.disconnect()
+                            try:
+                                shell = RemoteMachineShellConnection(
+                                    node, exit_on_failure=False)
+                            except Exception as e:
+                                self.log.warning("cannot map IP {0} to an ini "
+                                                 "server: {1}".format(ip, e))
+                                unmapped_ips.add(ip)
+                            else:
+                                hostname = shell.get_full_hostname()
+                                self.log.info("convert IP: {0} to hostname: {1}"
+                                              .format(ip, hostname))
+                                ip = hostname
+                                shell.disconnect()
                     if (port != 8091 and port == int(server.port)) or \
                             (port == 8091 and server.ip.lower() == ip.lower()):
                         lst.append(server)
