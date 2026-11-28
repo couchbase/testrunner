@@ -1,3 +1,4 @@
+import json
 import time
 from basetestcase import BaseTestCase
 from remote.remote_util import RemoteMachineShellConnection
@@ -106,6 +107,16 @@ class CreateBucketTests(BaseTestCase):
         else:
             raise Exception("No thing to test.  You need to put log_message=something_to_test")
 
+    def _user_item_count(self, bucket):
+        """Items in the bucket's user collections (all scopes but _system)"""
+        api = RestConnection(self.master).baseUrl + \
+            "pools/default/stats/range/kv_collection_item_count?bucket={0}&nodesAggregation=sum".format(bucket)
+        status, content, _ = RestConnection(self.master)._http_request(api)
+        if not status:
+            return -1
+        return sum(int(stat["values"][-1][1]) for stat in json.loads(content)["data"]
+                   if stat["metric"]["scope"] != "_system" and stat["values"])
+
     def test_travel_sample_bucket(self):
         sample = "travel-sample"
         if self.reset_node_services:
@@ -140,15 +151,17 @@ class CreateBucketTests(BaseTestCase):
                 self.fail("travel-sample bucket did not create")
 
         """ check for load data into travel-sample bucket """
+        # travel-sample.zip holds 63288 docs. curr_items also counts _system._query, where
+        # the query service writes CBO statistics for the sample's indexes; their number varies
+        sample_docs = 63288
         end_time = time.time() + 120
         while time.time() < end_time:
             self.sleep(10)
-            num_actual = self.get_item_count(self.master, "travel-sample")
-            if int(num_actual) == self.total_items_travel_sample:
+            num_actual = self._user_item_count("travel-sample")
+            if int(num_actual) == sample_docs:
                 break
-        self.assertTrue(int(num_actual) == self.total_items_travel_sample,
-                        "Items number expected %s, actual %s" % (
-                                    self.total_items_travel_sample, num_actual))
+        self.assertTrue(int(num_actual) == sample_docs,
+                        "Items number expected %s, actual %s" % (sample_docs, num_actual))
 
         """ check all indexes are completed """
         index_name = []
