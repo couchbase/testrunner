@@ -566,9 +566,9 @@ class CouchbaseCliTest(CliBaseTest, NewUpgradeBaseTest):
                   cluster_host="localhost", user="Administrator", password="password",
                                         admin_tools_package=self.admin_tools_package)
         server_info = self._get_cluster_info(remote_client)
-        """ In new single node not join any cluster yet,
-            IP of node will be 127.0.0.1 """
-        if "127.0.0.1" in server_info["otpNode"]:
+        """ A node that hasn't joined a cluster or been renamed
+            is named 127.0.0.1 or cb.local """
+        if "127.0.0.1" in server_info["otpNode"] or "cb.local" in server_info["otpNode"]:
             server_info["otpNode"] = "ns_1@{0}".format(remote_client.ip)
             server_info["hostname"] = "{0}:8091".format(remote_client.ip)
         otpNode = remote_client.ip
