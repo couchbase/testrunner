@@ -5748,7 +5748,10 @@ class RemoteMachineShellConnection(KeepRefs):
                 if x and "license = enterprise" in x:
                     enterprise = True
         else:
-            log.info("only check cb edition in unix enviroment")
+            # Windows has the same runtime.ini under the install directory
+            output, _ = self.execute_command("cat '{0}etc/runtime.ini'"
+                                             .format(testconstants.WIN_CB_PATH_PARA))
+            enterprise = any("license = enterprise" in x for x in output)
         return enterprise
 
     def get_cbversion(self, os_name):
