@@ -117,6 +117,18 @@ class CreateBucketTests(BaseTestCase):
         return sum(int(stat["values"][-1][1]) for stat in json.loads(content)["data"]
                    if stat["metric"]["scope"] != "_system" and stat["values"])
 
+    def _wait_for_query_service(self, timeout=120):
+        """Wait until the cluster map (nodeServices) advertises the query service"""
+        rest = RestConnection(self.master)
+        api = rest.baseUrl + "pools/default/nodeServices"
+        end_time = time.time() + timeout
+        while time.time() < end_time:
+            status, content, _ = rest._http_request(api)
+            if status and any("n1ql" in node["services"] for node in json.loads(content)["nodesExt"]):
+                return
+            self.sleep(2, "waiting for the query service to be advertised")
+        self.fail("Query service not advertised in nodeServices after %s s" % timeout)
+
     def test_travel_sample_bucket(self):
         sample = "travel-sample"
         if self.reset_node_services:
@@ -217,6 +229,9 @@ class CreateBucketTests(BaseTestCase):
 
         self.log.info("Add new user after reset node! ")
         self.add_built_in_server_user(node=self.master)
+        # The cluster map lists n1ql ~15 s after cluster-init. Until then cbimport
+        # skips the sample's indexes ("no Query Service") and still succeeds
+        self._wait_for_query_service()
         shell = RemoteMachineShellConnection(self.master)
         shell.execute_command(
             "{0}cbimport json -f sample -u Administrator -p password "
@@ -231,15 +246,17 @@ class CreateBucketTests(BaseTestCase):
                 self.fail("travel-sample bucket did not create")
 
         """ check for load data into travel-sample bucket """
+        # travel-sample.zip holds 63288 docs. curr_items also counts _system._query, where
+        # the query service writes CBO statistics for the sample's indexes; their number varies
+        sample_docs = 63288
         end_time = time.time() + 120
         while time.time() < end_time:
             self.sleep(10)
-            num_actual = self.get_item_count(self.master, "travel-sample")
-            if int(num_actual) == self.total_items_travel_sample:
+            num_actual = self._user_item_count("travel-sample")
+            if int(num_actual) == sample_docs:
                 break
-        self.assertTrue(int(num_actual) == self.total_items_travel_sample,
-                        "Items number expected %s, actual %s" % (
-                                self.total_items_travel_sample, num_actual))
+        self.assertTrue(int(num_actual) == sample_docs,
+                        "Items number expected %s, actual %s" % (sample_docs, num_actual))
         self.log.info("Total items %s " % num_actual)
 
         """ check all indexes are completed """
