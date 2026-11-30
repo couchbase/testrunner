@@ -9114,3 +9114,52 @@ class QueriesIndexTests(QueryTests):
         finally:
             # clean up
             self.run_cbq_query(f"DROP COLLECTION {collection_name} IF EXISTS", query_context=query_context)
+
+    def test_in_list_int64_beyond_2_53(self):
+        """
+        IN list with integers > 2^53 must keep int64 precision when building index spans
+        """
+        self.fail_if_no_buckets()
+        query_context = "default._default"
+        collection_name = "in_int64col"
+        values = {"d1": 9007199254740993, "d2": 153264729320753985, "d3": 5}
+
+        try:
+            self.run_cbq_query(f"CREATE COLLECTION {collection_name}", query_context=query_context)
+            self.sleep(3)
+            for key, seq in values.items():
+                self.run_cbq_query(f'INSERT INTO {collection_name} (KEY, VALUE) VALUES ("{key}", {{"seq": {seq}}})',
+                                   query_context=query_context)
+            self.run_cbq_query(f"CREATE INDEX ix_seq ON {collection_name}(seq)", query_context=query_context)
+            self.run_cbq_query(f"CREATE PRIMARY INDEX ON {collection_name}", query_context=query_context)
+            self.wait_for_all_indexes_online()
+
+            # (predicate, params, expected ids, exact literals that must appear in the index spans)
+            cases = [
+                ("IN [9007199254740993]", None, ["d1"], ["9007199254740993"]),
+                ("IN [9007199254740993, 1]", None, ["d1"], ["9007199254740993", "1"]),
+                ("IN [153264729320753985]", None, ["d2"], ["153264729320753985"]),
+                ("IN [5]", None, ["d3"], ["5"]),
+                ("IN $s", {"$s": [9007199254740993]}, ["d1"], None),
+                ("= 9007199254740993", None, ["d1"], ["9007199254740993"]),
+            ]
+            for predicate, params, expected, literals in cases:
+                ix_query = f"SELECT RAW META(d).id FROM {collection_name} d USE INDEX (ix_seq) WHERE d.seq {predicate}"
+                if literals:
+                    explain = self.run_cbq_query(f"EXPLAIN {ix_query}", query_params=params or {},
+                                                 query_context=query_context)
+                    plan = json.dumps(explain['results'][0]['plan'])
+                    self.assertIn('"index": "ix_seq"', plan, f"Expected ix_seq scan for seq {predicate}, got: {plan}")
+                    for literal in literals:
+                        for bound in ('low', 'high'):
+                            self.assertIn(f'"{bound}": "{literal}"', plan,
+                                          f"Index span for seq {predicate} lost precision, expected {bound} {literal}: {plan}")
+                result = self.run_cbq_query(ix_query, query_params=params or {}, query_context=query_context)
+                self.assertEqual(result['results'], expected,
+                                 f"Wrong rows for seq {predicate} via ix_seq: {result['results']}, expected {expected}")
+                primary_query = ix_query.replace("USE INDEX (ix_seq)", "USE INDEX (`#primary`)")
+                result = self.run_cbq_query(primary_query, query_params=params or {}, query_context=query_context)
+                self.assertEqual(result['results'], expected,
+                                 f"Wrong rows for seq {predicate} via primary: {result['results']}, expected {expected}")
+        finally:
+            self.run_cbq_query(f"DROP COLLECTION {collection_name} IF EXISTS", query_context=query_context)
