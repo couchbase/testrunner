@@ -161,7 +161,7 @@ class OpsChangeCasTests(CasBaseTest):
         threshold_reached = False
         end_time = time.time() + float(timeout)
         while not threshold_reached and time.time() < end_time:
-            if int(mc.stats()["vb_active_perc_mem_resident"]) >= active_resident_threshold:
+            if float(mc.stats()["vb_active_perc_mem_resident"]) >= active_resident_threshold:
                 self.log.info("vb_active_perc_mem_resident_ratio reached at %s " % (mc.stats()["vb_active_perc_mem_resident"]))
                 self.num_items += self.input.param("items", 40000)
                 random_key = self.key_generator()
@@ -170,7 +170,7 @@ class OpsChangeCasTests(CasBaseTest):
             else:
                 threshold_reached = True
                 self.log.info("DGM {0} state achieved!!!!".format(active_resident_threshold))
-        if time.time() > end_time and int(mc.stats()["vb_active_perc_mem_resident"]) >= active_resident_threshold:
+        if time.time() > end_time and float(mc.stats()["vb_active_perc_mem_resident"]) >= active_resident_threshold:
             raise Exception("failed to load items into bucket")
         """ at active resident ratio above, the first 100 keys
             insert into bucket will be non resident.  Then do touch command to test it """
