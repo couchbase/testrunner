@@ -12,6 +12,7 @@ import time
 import copy
 import json
 import random
+import socket
 import threading
 
 
@@ -314,9 +315,10 @@ class NewUpgradeBaseTest(BaseTestCase):
                 if self.rest is None:
                     self._new_master(self.master)
                 nodes = self.rest.get_nodes()
+                node_ips = [node.ip for node in nodes]
                 temp = []
                 for server in self.servers:
-                    if server.ip in [node.ip for node in nodes]:
+                    if server.ip in node_ips or self._resolves_to_node(server.ip, node_ips):
                         temp.append(server)
                 self.servers = temp
             except Exception as e:
@@ -330,6 +332,16 @@ class NewUpgradeBaseTest(BaseTestCase):
                 self.servers = self.upgrade_servers
         self.sleep(20, "sleep 20 seconds before run next test")
         self.log.info("==============  NewUpgradeBaseTest tearDown has completed ==============")
+
+    @staticmethod
+    def _resolves_to_node(host, node_ips):
+        """True if host resolves to one of node_ips. With hostnames in the ini
+           (IPv6 jobs), the master is named by its IP, not its hostname"""
+        try:
+            addrs = {a[4][0] for a in socket.getaddrinfo(host, None)}
+        except OSError:
+            return False
+        return any(ip.strip("[]") in addrs for ip in node_ips)
 
     def rebalance_load_setup_update(self,bucket,scope,collection):
         self.target_bucket = bucket
