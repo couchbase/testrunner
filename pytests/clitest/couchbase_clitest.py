@@ -2,6 +2,7 @@ import copy
 import json
 import os
 import random
+import socket
 import string, re
 import time
 import subprocess
@@ -571,6 +572,17 @@ class CouchbaseCliTest(CliBaseTest, NewUpgradeBaseTest):
         if "127.0.0.1" in server_info["otpNode"] or "cb.local" in server_info["otpNode"]:
             server_info["otpNode"] = "ns_1@{0}".format(remote_client.ip)
             server_info["hostname"] = "{0}:8091".format(remote_client.ip)
+        """ With hostnames in the ini (IPv6 jobs), a node that was never renamed
+            is named after the raw IPv6 address its hostname resolves to """
+        node_addr = server_info["otpNode"].split("@")[-1]
+        if ":" in node_addr and ":" not in remote_client.ip:
+            try:
+                host_addrs = [a[4][0] for a in socket.getaddrinfo(remote_client.ip, None, socket.AF_INET6)]
+            except socket.gaierror:
+                host_addrs = []
+            if node_addr in host_addrs:
+                server_info["otpNode"] = "ns_1@{0}".format(remote_client.ip)
+                server_info["hostname"] = "{0}:8091".format(remote_client.ip)
         otpNode = remote_client.ip
         """ need to remove [ ] brackets in ipv6 raw ip address """
         if "[" in otpNode:
