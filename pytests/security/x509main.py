@@ -57,6 +57,21 @@ class x509main:
     CLIENT_CERT_KEY = CACERTFILEPATH + IP_ADDRESS + ".key"
     CLIENT_CERT_PEM = CACERTFILEPATH + IP_ADDRESS + ".pem"
     SRC_CHAIN_FILE = CACERTFILEPATH + "long_chain" + IP_ADDRESS + ".pem"
+    # RFC 5280 ub-common-name: openssl refuses a longer subject CN
+    MAX_CN_LENGTH = 64
+
+    @staticmethod
+    def node_cert_cn(host):
+        """Subject CN used for a node certificate generated for `host`.
+
+        The full host always goes into the SAN, which is what the server
+        validates. Long FQDNs (e.g. Azure *.cloudapp.azure.com VMs) exceed
+        the 64 char CN limit, so fall back to the first DNS label for them.
+        Hosts within the limit are used unchanged.
+        """
+        if len(host) <= x509main.MAX_CN_LENGTH:
+            return host
+        return host.split(".")[0][:x509main.MAX_CN_LENGTH]
 
     def __init__(self,
                  host=None,
@@ -149,7 +164,7 @@ class x509main:
                 import sys
                 for line in fileinput.input("./pytests/security/clientconf3.conf", inplace=1):
                     if "ip_address" in line:
-                        line = line.replace("ip_address", server.ip)
+                        line = line.replace("ip_address", x509main.node_cert_cn(server.ip))
                     sys.stdout.write(line)
 
                 # print file contents for easy debugging
@@ -164,6 +179,8 @@ class x509main:
                 output, error = shell.execute_command("openssl x509 -req -in " + x509main.CACERTFILEPATH + server.ip + ".csr -CA " + x509main.CACERTFILEPATH + "int.pem -CAkey " +
                                 x509main.CACERTFILEPATH + "int.key -CAcreateserial -CAserial " + x509main.CACERTFILEPATH + "intermediateCA.srl -out " + x509main.CACERTFILEPATH + server.ip + ".pem -days 365 -sha256 -extfile ./pytests/security/clientconf3.conf -extensions req_ext")
                 log.info ('Output message is {0} and error message is {1}'.format(output, error))
+                if not os.path.exists(x509main.CACERTFILEPATH + server.ip + ".pem"):
+                    log.error("Node certificate for {0} was not generated, see openssl errors above".format(server.ip))
                 output, error = shell.execute_command("cat " + x509main.CACERTFILEPATH + server.ip + ".pem " + x509main.CACERTFILEPATH + "int.pem " + x509main.CACERTFILEPATH + "ca.pem > " + x509main.CACERTFILEPATH + "long_chain" + server.ip + ".pem")
                 log.info ('Output message is {0} and error message is {1}'.format(output, error))
 
