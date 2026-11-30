@@ -7,6 +7,24 @@ from deepdiff import DeepDiff
 import re
 class QueryAiQGTests(QueryTests):
 
+    @staticmethod
+    def _round_floats(obj, ndigits=2):
+        """Recursively round floats before handing results to DeepDiff(ignore_order=True).
+        That pairing step runs before significant_digits rounding, so a float-only difference
+        from non-associative SUM() aggregation (a different partial-sum merge order between
+        plans, not a real data mismatch) can fail to pair at all and show up as one item
+        added/removed instead of a tolerated match. Pre-rounding here avoids that without
+        needing DeepDiff's math_epsilon param, which this repo's pinned deepdiff==5.0.2 (see
+        requirements.txt) does not support.
+        """
+        if isinstance(obj, float):
+            return round(obj, ndigits)
+        if isinstance(obj, dict):
+            return {k: QueryAiQGTests._round_floats(v, ndigits) for k, v in obj.items()}
+        if isinstance(obj, list):
+            return [QueryAiQGTests._round_floats(v, ndigits) for v in obj]
+        return obj
+
     def setUp(self):
         super(QueryAiQGTests, self).setUp()
         self.log.info("==============  QueryAiQGTests setup has started ==============")
@@ -263,7 +281,8 @@ class QueryAiQGTests(QueryTests):
 
                     # Compare results
                     self.log.info("Comparing results between CBO and non-CBO runs...")
-                    diff = DeepDiff(result_cbo['results'], result_no_cbo['results'], 
+                    diff = DeepDiff(self._round_floats(result_cbo['results']),
+                                  self._round_floats(result_no_cbo['results']),
                                   ignore_order=True, significant_digits=5)
                     if diff:
                         if len(str(diff)) < 5000:
@@ -292,9 +311,13 @@ class QueryAiQGTests(QueryTests):
                 # Validate actual result matches expected result
                 if expected_result is not None:
                     if compare_udf:
-                        diff = DeepDiff(actual_result['results'][0]['$1'], expected_result['results'], ignore_order=True, significant_digits=5)
+                        diff = DeepDiff(self._round_floats(actual_result['results'][0]['$1']),
+                                        self._round_floats(expected_result['results']),
+                                        ignore_order=True, significant_digits=5)
                     else:
-                        diff = DeepDiff(actual_result['results'], expected_result['results'], ignore_order=True, significant_digits=5)
+                        diff = DeepDiff(self._round_floats(actual_result['results']),
+                                        self._round_floats(expected_result['results']),
+                                        ignore_order=True, significant_digits=5)
                     if diff:
                         # Only log diff if it's not too large
                         if len(str(diff)) < 5000:
