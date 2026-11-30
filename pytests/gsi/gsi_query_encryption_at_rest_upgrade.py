@@ -100,16 +100,19 @@ class GSIQueryEncryptionAtRestUpgrade(UpgradeSecondaryIndex, CRLBase):
         # name contains "upgrade" (see runtests() name-gating), so this class's
         # suite_setUp override never runs. Seed the run-scoped evidence dir here,
         # lazily, instead of depending on suite_setUp.
+        self.copy_encryption_failure_files = self.input.param("copy_encryption_failure_files", False)
         if not getattr(self.__class__, "_run_evidence_dir", None):
             ts = time.strftime("%Y%m%d_%H%M%S")
             self.__class__._run_evidence_dir = f"/tmp/run_{ts}"
-            os.makedirs(self.__class__._run_evidence_dir, exist_ok=True)
+            if self.copy_encryption_failure_files:
+                os.makedirs(self.__class__._run_evidence_dir, exist_ok=True)
             self.log.info(
                 f"Evidence directory for this run: {self.__class__._run_evidence_dir}"
             )
         test_name = self._testMethodName
         self._evidence_dir = os.path.join(self.__class__._run_evidence_dir, test_name)
-        os.makedirs(self._evidence_dir, exist_ok=True)
+        if self.copy_encryption_failure_files:
+            os.makedirs(self._evidence_dir, exist_ok=True)
         self.log.info(f"Per-test evidence directory: {self._evidence_dir}")
 
     def tearDown(self):
@@ -131,6 +134,8 @@ class GSIQueryEncryptionAtRestUpgrade(UpgradeSecondaryIndex, CRLBase):
     def _copy_failed_file_from_node(self, node, remote_filepath):
         """Copy a remote file that failed encryption validation to self._evidence_dir.
         Returns the local destination path, or None if the copy failed."""
+        if not self.copy_encryption_failure_files:
+            return None
         try:
             remote_dir = os.path.dirname(remote_filepath)
             filename = os.path.basename(remote_filepath)

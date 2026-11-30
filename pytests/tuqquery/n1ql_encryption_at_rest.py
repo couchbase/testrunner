@@ -56,9 +56,11 @@ class QueryEncryptionAtRestTests(BaseSecondaryIndexingTests):
         self.json_template = self.input.param("json_template", "Person")
         self.defer_build = self.input.param("defer_build", False)
         test_name = self._testMethodName
+        self.copy_encryption_failure_files = self.input.param("copy_encryption_failure_files", False)
         evidence_root = getattr(self.__class__, "_run_evidence_dir", "/tmp/run_unknown")
         self._evidence_dir = os.path.join(evidence_root, test_name)
-        os.makedirs(self._evidence_dir, exist_ok=True)
+        if self.copy_encryption_failure_files:
+            os.makedirs(self._evidence_dir, exist_ok=True)
         self.log.info(f"Per-test evidence directory: {self._evidence_dir}")
         self.log.info("==============  QueryEncryptionAtRestTests setup has completed ==============")
 
@@ -150,7 +152,8 @@ class QueryEncryptionAtRestTests(BaseSecondaryIndexingTests):
         super(QueryEncryptionAtRestTests, self).suite_setUp()
         ts = time.strftime("%Y%m%d_%H%M%S")
         QueryEncryptionAtRestTests._run_evidence_dir = f"/tmp/run_{ts}"
-        os.makedirs(QueryEncryptionAtRestTests._run_evidence_dir, exist_ok=True)
+        if self.input.param("copy_encryption_failure_files", False):
+            os.makedirs(QueryEncryptionAtRestTests._run_evidence_dir, exist_ok=True)
         self.log.info(f"Evidence directory for this run: {QueryEncryptionAtRestTests._run_evidence_dir}")
         self.log.info("==============  QueryEncryptionAtRestTests suite_setUp has completed ==============")
 
@@ -167,6 +170,8 @@ class QueryEncryptionAtRestTests(BaseSecondaryIndexingTests):
     def _copy_failed_file_from_node(self, node, remote_filepath):
         """Copy a remote file that failed encryption validation to self._evidence_dir.
         Returns the local destination path, or None if the copy failed."""
+        if not self.copy_encryption_failure_files:
+            return None
         try:
             remote_dir = os.path.dirname(remote_filepath)
             filename = os.path.basename(remote_filepath)

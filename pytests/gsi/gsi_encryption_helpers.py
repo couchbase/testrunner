@@ -3333,6 +3333,57 @@ class GSIEncryptionAtRestBase:
             f"Baseline: {sorted(baseline)}"
         )
 
+<<<<<<< HEAD   (3558ac GSI upgrade confs: use 7.2.9-9230 GA as initial_version)
+=======
+    def wait_for_no_unencrypted_in_use(self, index_nodes, key_type, timeout=600):
+        """Wait until no index node reports <unencrypted> in use for key_type, i.e. plaintext
+        written before encryption was enabled has been re-encrypted. Keys left by earlier test
+        clusters on reused nodes can stay in use for good, so they are not waited on."""
+        deadline = time.time() + timeout
+        while True:
+            pending = []
+            for node in index_nodes:
+                try:
+                    status, resp = RestConnection(node).get_indexer_in_use_encryption_keys()
+                except Exception:
+                    status, resp = False, None
+                entries = [v for label, v in resp.items() if self._is_key_type_entry(label, key_type)] \
+                    if status and isinstance(resp, dict) else []
+                # No answer, a non-dict answer or no entry for key_type is not proof of "clean"
+                if not entries or any(str(k).strip().lower() in GSIEncryptionHelpers._UNENCRYPTED_KEY_PLACEHOLDERS
+                                      for v in entries for k in (v if isinstance(v, list) else [v])):
+                    pending.append(node.ip)
+            if not pending:
+                return
+            if time.time() >= deadline:
+                self.fail(f"[{key_type}] still unencrypted (or not answering) on {pending} after {timeout} s")
+            self.sleep(15, f"Waiting for [{key_type}] <unencrypted> to clear on {pending}")
+
+    def poll_for_indexer_key_ids_gone(self, index_nodes, old_key_ids, timeout=600, label="",
+                                      key_type=None):
+        """Wait until none of old_key_ids is in use on any index node (DEK drop /
+        re-encryption done). Every node must answer, so a node that is down or
+        restarting can't make old keys look gone."""
+        old = {str(k) for k in old_key_ids}
+        deadline = time.time() + timeout
+        remaining = sorted(old)
+        while time.time() < deadline:
+            try:
+                in_use = set(self.get_indexer_in_use_key_ids(index_nodes, key_type=key_type,
+                                                              wait_ready_timeout=0))
+            except Exception as ex:
+                if "returned no" not in str(ex):
+                    raise
+                in_use = set()  # nothing of this type in use any more
+            remaining = sorted(in_use & old)
+            if not remaining and not self.in_use_keys_skipped_nodes:
+                self.log.info(f"{label}Old indexer {key_type or ''} key IDs {sorted(old)} no longer in use")
+                return sorted(in_use)
+            self.sleep(15, f"{label}Waiting for old key IDs to go: still in use {remaining}, "
+                           f"not answering {self.in_use_keys_skipped_nodes}")
+        self.fail(f"{label}Old key IDs {remaining} still in use (or nodes not answering) after {timeout} s")
+
+>>>>>>> CHANGE (4ba7dc Add KMIP data-key support and opt-in copy of encryption-fail)
     def verify_prerequisites(self, min_index_nodes=3, check_encryption=True, step_prefix="[STEP 1]"):
         index_nodes = self.get_nodes_from_services_map(service_type="index", get_all_nodes=True)
         self.log.info(f"{step_prefix} Found {len(index_nodes)} index nodes: {[n.ip for n in index_nodes]}")
