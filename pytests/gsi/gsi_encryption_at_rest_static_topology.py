@@ -52,6 +52,15 @@ class GSIEncryptionAtRestStaticTopology(GSIEncryptionAtRestBase, BaseSecondaryIn
         self.skip_corruption_checks = False
         super(GSIEncryptionAtRestStaticTopology, self).setUp()
         self.log.info("==============  GSIEncryptionAtRestStaticTopology setup has started ==============")
+        # Data written before 'other'/'log' encryption was enabled stays plaintext until its DEKs are dropped
+        if self.input.param("reencrypt_existing_at_setup", False):
+            index_nodes = self.get_nodes_from_services_map(service_type="index", get_all_nodes=True)
+            for key_type, enabled, drop_deks in (("other", self.enable_other_encryption_at_rest, self.rest.trigger_other_reencryption),
+                                                 ("log", self.enable_log_encryption_at_rest, self.rest.trigger_log_reencryption)):
+                if enabled:
+                    self.poll_for_new_indexer_key_ids(index_nodes, [], timeout=600, key_type=key_type)
+                    self.assertTrue(drop_deks()[0], f"dropEncryptionAtRestDeks/{key_type} failed")
+                    self.wait_for_no_unencrypted_in_use(index_nodes, key_type, timeout=600)
         self.rest.delete_all_buckets()
         self.bucket_count = self.input.param("bucket_count", 1)
         self.num_scopes = self.input.param("num_scopes", 1)

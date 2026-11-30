@@ -113,7 +113,8 @@ class OnPremBaseTestCase(unittest.TestCase):
             kmip_config = json.load(f)
         self.kmip_ip = kmip_config["kmip_ip"]
         self.kmip_host_name = kmip_config["host_name"]
-        self.kmip_password = self.input.param("kmip_password", None)
+        # KMIP_PASSWORD env var (Jenkins credential) keeps the password out of the job params and logs
+        self.kmip_password = os.environ.get("KMIP_PASSWORD") or self.input.param("kmip_password", None)
         self.kmip_cert_path = kmip_config["certs"]["path"]
         self.KMIP_pkcs8_file_name = self.input.param(
             "KMIP_pkcs8_file_name", "client-key-pkcs8.pem")
@@ -513,11 +514,17 @@ class OnPremBaseTestCase(unittest.TestCase):
                 traceback.print_exc()
                 self.fail(e)
 
+            # Copy KMIP client certs to the nodes before the KMIP secret is created
+            if self.create_KMIP_secret:
+                for server in self.servers:
+                    self.get_KMIP_certificate(server)
+
             # Creating encryption keys
             encryption_result = self.encryption_util.setup_encryption_at_rest(
                 cluster_master=self.master,
                 bypass_encryption_func=self.bypass_encryption_setting,
                 create_KMIP_secret=self.create_KMIP_secret,
+                KMIP_for_data_encryption=self.KMIP_for_data_encryption,
                 enable_encryption_at_rest=self.enable_encryption_at_rest,
                 enable_config_encryption_at_rest=self.enable_config_encryption_at_rest,
                 enable_log_encryption_at_rest=self.enable_log_encryption_at_rest,
@@ -661,6 +668,40 @@ class OnPremBaseTestCase(unittest.TestCase):
         end_time = time.time()
         total_time = end_time - start_time
         self.log.info("Time to execute basesetup : %s" % total_time)
+
+    def get_KMIP_certificate(self, node):
+        """Copy the KMIP client cert/key from the cert host in kmip_config.json
+        into client_certs_path on the node (ported from TAF onPrem_basetestcase).
+        Skipped when kmip_password is not passed, so pre-placed certs still work."""
+        if not self.kmip_password:
+            self.log.warning("kmip_password not set, skipping KMIP cert copy to {0}; "
+                             "certs must already be in {1}".format(node.ip, self.client_certs_path))
+            return
+        shell = RemoteMachineShellConnection(node)
+        try:
+            if shell.extract_remote_info().type.lower() == 'windows':
+                self.log.warning("Skipping KMIP cert copy on windows node {0}".format(node.ip))
+                return
+            shell.execute_command("mkdir -p " + self.client_certs_path)
+            shell.execute_command("command -v sshpass || yum install -y sshpass || apt install -y sshpass")
+            # Copy only the client key and cert, not the rest of the KMIP host's cert dir
+            # (one scp per file: sshpass answers one password prompt per connection).
+            scp_command = " && ".join(
+                "sshpass -p '{0}' scp -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null "
+                "root@{1}:{2}{3} {4}".format(self.kmip_password, self.kmip_ip, self.kmip_cert_path,
+                                             f, self.client_certs_path)
+                for f in (self.KMIP_pkcs8_file_name, self.KMIP_cert_file_name))
+            # Always overwrite: pooled VMs can hold another KMIP setup's certs under the same names.
+            # debug=False hides the kmip_password in this command.
+            output, error = shell.execute_command(scp_command + " && echo copied", debug=False)
+            if "copied" not in output:
+                raise Exception("KMIP cert copy from {0} to {1}:{2} failed: {3}".format(
+                    self.kmip_ip, node.ip, self.client_certs_path, error))
+            shell.execute_command("chown -R couchbase:couchbase " + self.client_certs_path)
+            self.log.info("Copied KMIP certs from {0} to {1}:{2}".format(
+                self.kmip_ip, node.ip, self.client_certs_path))
+        finally:
+            shell.disconnect()
 
     def bypass_encryption_setting(self):
         self.log.info("Bypassing encryption restrictions")

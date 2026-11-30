@@ -197,18 +197,21 @@ class BaseSecondaryIndexingTests(QueryTests):
         # (mirrors gsi_query_encryption_at_rest_upgrade.py). Bounded by
         # MAX_ENCRYPTION_EVIDENCE_FILES in _finalize_encryption_results so a
         # category with hundreds of matches (e.g. metadata_repo) doesn't flood it.
+        self.copy_encryption_failure_files = self.input.param("copy_encryption_failure_files", False)
         if not getattr(self.__class__, "_run_evidence_dir", None):
             ts = time.strftime("%Y%m%d_%H%M%S")
             self.__class__._run_evidence_dir = f"/tmp/gsi_encryption_evidence_{ts}"
-            os.makedirs(self.__class__._run_evidence_dir, exist_ok=True)
-            self.log.info(
-                f"Encryption-failure evidence directory for this run: "
-                f"{self.__class__._run_evidence_dir}"
-            )
+            if self.copy_encryption_failure_files:
+                os.makedirs(self.__class__._run_evidence_dir, exist_ok=True)
+                self.log.info(
+                    f"Encryption-failure evidence directory for this run: "
+                    f"{self.__class__._run_evidence_dir}"
+                )
         self._evidence_dir = os.path.join(
             self.__class__._run_evidence_dir, self._testMethodName
         )
-        os.makedirs(self._evidence_dir, exist_ok=True)
+        if self.copy_encryption_failure_files:
+            os.makedirs(self._evidence_dir, exist_ok=True)
         self.description = self.input.param("description", None)
         self.similarity = self.input.param("similarity", "L2_SQUARED")
         self.base64 = self.input.param("base64", False)
@@ -489,6 +492,8 @@ class BaseSecondaryIndexingTests(QueryTests):
         Mirrors the helper in gsi_query_encryption_at_rest_upgrade.py. Returns
         the local destination path, or None if the copy failed.
         """
+        if not self.copy_encryption_failure_files:
+            return None
         try:
             remote_dir = os.path.dirname(remote_filepath)
             filename = os.path.basename(remote_filepath)
@@ -673,7 +678,7 @@ class BaseSecondaryIndexingTests(QueryTests):
             # fail_on_error=False (e.g. gsi_query_encryption_at_rest_upgrade.py)
             # already do their own copying off the returned results dict —
             # copying here too would just duplicate that work.
-            if fail_on_error and index_nodes:
+            if fail_on_error and index_nodes and self.copy_encryption_failure_files:
                 copied_files = self._copy_failed_encryption_evidence(results, index_nodes)
                 if copied_files:
                     self.log.error(

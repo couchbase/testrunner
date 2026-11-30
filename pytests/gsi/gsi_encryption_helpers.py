@@ -4039,6 +4039,30 @@ class GSIEncryptionAtRestBase:
             f"Baseline: {sorted(baseline)}"
         )
 
+    def wait_for_no_unencrypted_in_use(self, index_nodes, key_type, timeout=600):
+        """Wait until no index node reports <unencrypted> in use for key_type, i.e. plaintext
+        written before encryption was enabled has been re-encrypted. Keys left by earlier test
+        clusters on reused nodes can stay in use for good, so they are not waited on."""
+        deadline = time.time() + timeout
+        while True:
+            pending = []
+            for node in index_nodes:
+                try:
+                    status, resp = RestConnection(node).get_indexer_in_use_encryption_keys()
+                except Exception:
+                    status, resp = False, None
+                entries = [v for label, v in resp.items() if self._is_key_type_entry(label, key_type)] \
+                    if status and isinstance(resp, dict) else []
+                # No answer, a non-dict answer or no entry for key_type is not proof of "clean"
+                if not entries or any(str(k).strip().lower() in GSIEncryptionHelpers._UNENCRYPTED_KEY_PLACEHOLDERS
+                                      for v in entries for k in (v if isinstance(v, list) else [v])):
+                    pending.append(node.ip)
+            if not pending:
+                return
+            if time.time() >= deadline:
+                self.fail(f"[{key_type}] still unencrypted (or not answering) on {pending} after {timeout} s")
+            self.sleep(15, f"Waiting for [{key_type}] <unencrypted> to clear on {pending}")
+
     def poll_for_indexer_key_ids_gone(self, index_nodes, old_key_ids, timeout=600, label="",
                                       key_type=None):
         """Wait until none of old_key_ids is in use on any index node (DEK drop /
