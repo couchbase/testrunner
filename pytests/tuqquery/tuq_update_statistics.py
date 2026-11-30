@@ -56,7 +56,8 @@ class QueryUpdateStatsTests(QueryTests):
         # wait for 8 seconds for stats to be deleted
         self.sleep(8)
         # delete from travel-sample bucket stats via delete query
-        self.run_cbq_query(query="DELETE FROM `travel-sample`._system._query WHERE type = 'histogram'")
+        if self.get_bucket_from_name("travel-sample"):
+            self.run_cbq_query(query="DELETE FROM `travel-sample`._system._query WHERE type = 'histogram'")
 
         self.log.info("==============  QueryUpdateStatsTests setup has completed ==============")
         self.log_config_info()
@@ -1174,3 +1175,56 @@ class QueryUpdateStatsTests(QueryTests):
         )
 
 
+
+    def test_update_stats_pairs_index_spill(self):
+        """
+        UPDATE STATISTICS on a DISTINCT PAIRS(self) index with a tiny per-request memory_quota
+        forces the histogram sort to spill many files. It must succeed (previously failed with
+        error 5360 'Failed to write to spill file') and store the histogram.
+        """
+        scope = "pairs_spill_scope"
+        collection = "pairs_spill_coll"
+        keyspace = f"`{self.bucket_name}`.`{scope}`.`{collection}`"
+        try:
+            self.run_cbq_query(f"CREATE SCOPE `{self.bucket_name}`.`{scope}` IF NOT EXISTS")
+            self.sleep(2)
+            self.run_cbq_query(f"CREATE COLLECTION {keyspace} IF NOT EXISTS")
+            self.sleep(5)
+            for low in range(0, 40000, 10000):
+                self.run_cbq_query(
+                    f"UPSERT INTO {keyspace} (KEY k, VALUE v) "
+                    f"SELECT 'd' || TO_STR(i) AS k, "
+                    f"{{'type': 't' || TO_STR(i % 4), 'id': 'G' || TO_STR(i), "
+                    f"'status': ['active', 'pending', 'closed'][i % 3], "
+                    f"'email': 'u' || TO_STR(i) || '@example.org', "
+                    f"'phones': ['555-' || TO_STR(i), '556-' || TO_STR(i % 97)], "
+                    f"'assigned': {{'assigned': ARRAY {{'status': ['on', 'off'][(i + j) % 2], "
+                    f"'items': ARRAY {{'sku': 'S' || TO_STR(i * 7 + k), 'qty': k}} FOR k IN ARRAY_RANGE(0, 3) END}} "
+                    f"FOR j IN ARRAY_RANGE(0, 3) END, "
+                    f"'byService': OBJECT 'G' || TO_STR(i * 10 + j): "
+                    f"{{'active': (i + j) % 2 = 0, 'price': ROUND(RANDOM() * 300, 2), 'name': 'Plan ' || TO_STR(j)}} "
+                    f"FOR j IN ARRAY_RANGE(0, 4) END}}, "
+                    f"'byService': OBJECT 'G' || TO_STR(i * 10 + j): "
+                    f"{{'active': (i + j) % 2 = 0, 'price': ROUND(RANDOM() * 300, 2), 'name': 'Service ' || TO_STR(j)}} "
+                    f"FOR j IN ARRAY_RANGE(0, 5) END, "
+                    f"'txn': {{'lines': ARRAY {{'itemId': 'I-' || TO_STR(i + j), 'seq': j, "
+                    f"'ret': {{'amt': {{'_value': TO_STR(ROUND(RANDOM() * 5000, 2))}}}}}} FOR j IN ARRAY_RANGE(0, 4) END, "
+                    f"'end': {{'_value': '2025-07-18T05:11:18.7284Z'}}}}, "
+                    f"'notes': [{{'note': 'note text ' || TO_STR(i), 'tags': ['a', 'b']}}], "
+                    f"'classification': {{'confidence': 0.7, 'labels': ['x', 'y']}}}} AS v "
+                    f"FROM ARRAY_RANGE({low}, {low + 10000}) AS i")
+            count = self.run_cbq_query(f"SELECT RAW COUNT(*) FROM {keyspace}")['results'][0]
+            self.assertEqual(count, 40000, f"Expected 40000 docs loaded, got {count}")
+            self.run_cbq_query(f"CREATE INDEX ix_pairs ON {keyspace}(DISTINCT PAIRS(self))")
+            self.wait_for_all_indexes_online()
+            # memory_quota is in MB; 1 forces the sort to spill on nearly every append
+            self.run_cbq_query(f"UPDATE STATISTICS FOR {keyspace} INDEX ALL",
+                               query_params={'memory_quota': 1})
+            result = self.run_cbq_query(
+                f"SELECT RAW META().id FROM `{self.bucket_name}`._system._query "
+                f"WHERE META().id LIKE 'cbo::%{scope}.{collection}(histogram)%'")
+            self.log.info(f"Histogram documents: {result['results']}")
+            self.assertTrue(any('pairs' in key for key in result['results']),
+                            f"No histogram stored for the PAIRS(self) index: {result['results']}")
+        finally:
+            self.run_cbq_query(f"DROP SCOPE `{self.bucket_name}`.`{scope}` IF EXISTS")
