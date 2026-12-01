@@ -1,6 +1,7 @@
 import re
 import time
 
+from lib.testops.capabilities import Capability
 from membase.api.rest_client import RestConnection
 from remote.remote_util import RemoteMachineShellConnection
 
@@ -60,7 +61,19 @@ class XDCRPrioritization(XDCRNewBaseTest):
                         break
 
 
+    def __cluster_target_of(self, server):
+        for cluster in self.get_cb_clusters():
+            if any(node.ip == server.ip and str(node.port) == str(server.port) for node in cluster.get_nodes()):
+                return cluster.target
+        return None
+
     def _verify_dcp_priority(self, server):
+        # a secondary check: cbstats needs a shell on the node, the goxdcr priority readback runs either way
+        target = self.__cluster_target_of(server)
+        if target is not None and not target.supports(Capability.NODE_SHELL):
+            self.log.info("Skipping the DCP priority check on {0}: its cluster allows no node shell "
+                          "to run cbstats".format(server.ip))
+            return
         expected_priority = {}
         rest = RestConnection(server)
         buckets = rest.get_buckets()
@@ -86,7 +99,8 @@ class XDCRPrioritization(XDCRNewBaseTest):
                 (bucket.name, cluster.get_name()), None)
             if param_str:
                 expected_priority = (param_str.split('priority:')[1]).split(',')[0]
-                actual_priority = str(rest.get_xdcr_param(bucket.name, bucket.name, "priority"))
+                actual_priority = str(cluster.get_replication_by_bucket_names(
+                    bucket.name, bucket.name, required=True).get_xdcr_setting("priority"))
                 if expected_priority != actual_priority:
                     match = False
                 self.print_status(bucket.name, cluster.get_master_node().ip, "goxdcr priority",

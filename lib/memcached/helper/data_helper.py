@@ -788,6 +788,7 @@ class VBucketAwareMemcached(object):
                     server = TestInputServer()
                     server.rest_username = rest.username
                     server.rest_password = rest.password
+                    server.hosted_on_cloud = getattr(rest, "hosted_on_cloud", False)
                     for node in nodes:
                         if node.ip == masterIp and node.memcached == masterPort:
                             server.port = node.port
@@ -841,6 +842,7 @@ class VBucketAwareMemcached(object):
             server.port = rest.port
             server.rest_username = rest.username
             server.rest_password = rest.password
+            server.hosted_on_cloud = getattr(rest, "hosted_on_cloud", False)
             try:
                 for node in nodes:
                     if node.ip == serverIp and (node.memcached == serverPort or

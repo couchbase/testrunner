@@ -305,6 +305,11 @@ class RestConnection(object):
 
     def __init__(self, serverInfo, check_connectivity=True,
                  max_retry_count=5, conn_timeout=120):
+        # Capella-hosted servers refuse nodes/self to DB users; see get_nodes_self
+        if isinstance(serverInfo, dict):
+            self.hosted_on_cloud = bool(serverInfo.get("hosted_on_cloud", False))
+        else:
+            self.hosted_on_cloud = bool(getattr(serverInfo, "hosted_on_cloud", False))
         # serverInfo can be a json object/dictionary
         if isinstance(serverInfo, dict):
             self.ip = serverInfo["ip"]
@@ -2655,7 +2660,7 @@ class RestConnection(object):
 
     # returns node data for this host
     def get_nodes_self(self, timeout=120):
-        if CbServer.capella_run:
+        if CbServer.capella_run or getattr(self, "hosted_on_cloud", False):
             return self.get_limited_nodes_self(timeout)
         else:
             node = None

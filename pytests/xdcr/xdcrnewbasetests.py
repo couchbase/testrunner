@@ -11,6 +11,7 @@ import base64
 import urllib.parse
 import yaml
 import subprocess
+import tempfile
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from typing import List, Tuple
@@ -32,6 +33,7 @@ from security.auditmain import audit
 from security.ntonencryptionBase import ntonencryptionBase
 from security.rbac_base import RbacBase
 from security.x509_multiple_CA_util import x509main
+from tasks.task import VerifyRevIdTask
 from testconstants import STANDARD_BUCKET_PORT, WIN_COUCHBASE_LOGS_PATH
 
 from TestInput import TestInputSingleton
@@ -40,6 +42,12 @@ from lib.membase.api.exception import XDCRException
 from lib.SystemEventLogLib.Events import EventHelper
 from lib.SystemEventLogLib.xdcr_events import XDCRServiceEvents
 from lib import global_vars
+from lib.capella.multi_cluster import CAPELLA_TEST_BUCKET_RE, CapellaConfigError, capella_positions, \
+    db_credentials, merge_cluster_positions, resolve_capella_clusters
+from lib.capella.v2_xdcr import CapellaXdcrApi
+from lib.testops.capabilities import UnsupportedOnTarget
+from lib.testops.cluster_target import ClusterContext, ClusterRunTarget
+from lib.testops.xdcr_ops import make_xdcr_ops
 from scripts import collect_data_files
 from scripts.collect_server_info import cbcollectRunner
 from scripts.java_sdk_setup import JavaSdkSetup
@@ -559,7 +567,11 @@ class NodeHelper:
     @staticmethod
     def get_cb_version(node):
         rest = RestConnection(node)
-        version = rest.get_nodes_self().version
+        if getattr(node, "hosted_on_cloud", False):
+            # Capella denies nodes/self to the database user; pools carries the same "x.x.x-build-edition" string
+            version = rest.get_pools_info()["implementationVersion"]
+        else:
+            version = rest.get_nodes_self().version
         return version[:version.rfind('-')]
 
     @staticmethod
@@ -1225,6 +1237,11 @@ class XDCRRemoteClusterRef:
     def add(self):
         """create cluster reference- add remote cluster
         """
+        ops = self.__src_cluster.xdcr_ops
+        if ops.implicit_remote_refs:
+            # the replication create names the target cluster, so there is no reference to post
+            self.__rest_info = ops.describe_remote_ref(self)
+            return
         rest_conn_src = RestConnection(self.__src_cluster.get_master_node())
         certificate = None
         dest_master = self.__dest_cluster.get_master_node()
@@ -1348,6 +1365,8 @@ class XDCRRemoteClusterRef:
                                                     ))
 
     def remove(self):
+        if self.__src_cluster.xdcr_ops.implicit_remote_refs:
+            return
         RestConnection(
             self.__src_cluster.get_master_node()).remove_remote_cluster(
             self.__name)
@@ -1374,7 +1393,7 @@ class XDCRRemoteClusterRef:
     def start_all_replications(self):
         """Start all created replication
         """
-        [repl.start() for repl in self.__replications]
+        self.__src_cluster.xdcr_ops.start_replications(self.__replications)
 
     def pause_all_replications(self, verify=False):
         """Pause all created replication
@@ -1393,12 +1412,7 @@ class XDCRRemoteClusterRef:
         [repl.resume(repl_id=repl.get_repl_id(), verify=verify) for repl in self.__replications]
 
     def stop_all_replications(self):
-        rest = RestConnection(self.__src_cluster.get_master_node())
-        rest_all_repls = rest.get_replications()
-        for repl in self.__replications:
-            for rest_all_repl in rest_all_repls:
-                if repl.get_repl_id() == rest_all_repl['id']:
-                    repl.cancel(rest, rest_all_repl)
+        self.__src_cluster.xdcr_ops.delete_replications(self.__replications)
         self.clear_all_replications()
 
 
@@ -1426,6 +1440,8 @@ class XDCReplication:
 
         # Response from REST API
         self.__rep_id = None
+        # control-plane replication id when the source cluster is on Capella
+        self.capella_id = None
 
     def __str__(self):
         return "Replication {0}:{1} -> {2}:{3}".format(
@@ -1496,6 +1512,13 @@ class XDCReplication:
             xdcr_params[xdcr_param_map[test_param]] = value
         return xdcr_params
 
+    def get_create_params(self):
+        """Settings the replication is created with. Pure: a random filter is drawn once, in __init__."""
+        return self.__convert_test_to_xdcr_params()
+
+    def get_rep_type(self):
+        return self.__rep_type
+
     def get_filter_exp(self):
         if TEST_XDCR_PARAM.FILTER_EXP in self.__test_xdcr_params:
             return self.__test_xdcr_params[TEST_XDCR_PARAM.FILTER_EXP]
@@ -1565,21 +1588,27 @@ class XDCReplication:
     def get_xdcr_setting(self, param):
         """Get a replication setting value
         """
-        src_master = self.__src_cluster.get_master_node()
-        return RestConnection(src_master).get_xdcr_param(
-                    self.__from_bucket.name,
-                    self.__to_bucket.name,
-                    param)
+        return self.__src_cluster.xdcr_ops.get_setting(self, param)
+
+    def get_xdcr_settings(self):
+        """All settings of this replication, as a dict
+        """
+        return self.__src_cluster.xdcr_ops.get_settings(self)
+
+    def set_xdcr_params(self, settings):
+        """Set several replication settings in one call
+        """
+        self.__src_cluster.xdcr_ops.set_settings(self, settings)
+
+    def replication_status(self):
+        """{"status", "changes_left", "errors"} of this replication
+        """
+        return self.__src_cluster.xdcr_ops.replication_status(self)
 
     def set_xdcr_param(self, param, value, verify_event=True):
         """Set a replication setting to a value
         """
-        src_master = self.__src_cluster.get_master_node()
-        RestConnection(src_master).set_xdcr_param(
-            self.__from_bucket.name,
-            self.__to_bucket.name,
-            param,
-            value)
+        self.__src_cluster.xdcr_ops.set_setting(self, param, value)
         self.log.info("Updated {0}={1} on bucket'{2}' on {3}".format(param, value, self.__from_bucket.name,
                                                                      self.__src_cluster.get_master_node().ip))
         self.__updated_params[param] = value
@@ -1602,27 +1631,24 @@ class XDCReplication:
 
     def start(self):
         """Start replication"""
-        src_master = self.__src_cluster.get_master_node()
-        rest_conn_src = RestConnection(src_master)
-        self.__rep_id = rest_conn_src.start_replication(
-            REPLICATION_TYPE.CONTINUOUS,
-            self.__from_bucket,
-            self.__remote_cluster_ref.get_name(),
-            rep_type=self.__rep_type,
-            toBucket=self.__to_bucket,
-            xdcr_params=self.__convert_test_to_xdcr_params())
+        self.__rep_id = self.__src_cluster.xdcr_ops.create_replication(
+            self, self.__convert_test_to_xdcr_params())
         self.__validate_start_audit_event()
         #if within this 10s for pipeline updater if we try to create another replication, it doesn't work until the previous pipeline is updated.
         # but better to have this 10s sleep between replications.
         time.sleep(10)
 
+    def set_started(self, goxdcr_id, capella_id=None):
+        """Record a replication a batch create started: its ids and the start event, without start()'s sleep"""
+        self.__rep_id = goxdcr_id
+        if capella_id is not None:
+            self.capella_id = capella_id
+        self.__validate_start_audit_event()
+
     def __verify_pause(self):
         """Verify if replication is paused"""
-        src_master = self.__src_cluster.get_master_node()
         # Is bucket replication paused?
-        if not RestConnection(src_master).is_replication_paused(
-                self.__from_bucket.name,
-                self.__to_bucket.name):
+        if not self.__src_cluster.xdcr_ops.is_paused(self, by_id=False):
             raise XDCRException(
                 "XDCR is not paused for SrcBucket: {0}, Target Bucket: {1}".
                 format(self.__from_bucket.name,
@@ -1638,13 +1664,13 @@ class XDCReplication:
 
     def pause(self, repl_id=None, verify=False):
         """Pause replication"""
-        src_master = self.__src_cluster.get_master_node()
+        ops = self.__src_cluster.xdcr_ops
         if repl_id:
-            if not RestConnection(src_master).is_replication_paused_by_id(repl_id):
-                RestConnection(src_master).pause_resume_repl_by_id(repl_id, REPL_PARAM.PAUSE_REQUESTED, 'true')
+            # by this replication's own id, which every caller passes as repl_id
+            if not ops.is_paused(self, by_id=True):
+                ops.pause_resume_by_id(self, 'true')
         else:
-            if not RestConnection(src_master).is_replication_paused(
-                    self.__from_bucket.name, self.__to_bucket.name):
+            if not ops.is_paused(self, by_id=False):
                 self.set_xdcr_param(
                     REPL_PARAM.PAUSE_REQUESTED,
                     'true',
@@ -1691,8 +1717,7 @@ class XDCReplication:
         """Verify if replication is resumed"""
         src_master = self.__src_cluster.get_master_node()
         # Is bucket replication paused?
-        if RestConnection(src_master).is_replication_paused(self.__from_bucket.name,
-                                                            self.__to_bucket.name):
+        if self.__src_cluster.xdcr_ops.is_paused(self, by_id=False):
             raise XDCRException(
                 "Replication is not resumed for SrcBucket: {0}, \
                 Target Bucket: {1}".format(self.__from_bucket, self.__to_bucket))
@@ -1710,13 +1735,13 @@ class XDCReplication:
 
     def resume(self, repl_id=None, verify=False):
         """Resume replication if paused"""
-        src_master = self.__src_cluster.get_master_node()
+        ops = self.__src_cluster.xdcr_ops
         if repl_id:
-            if RestConnection(src_master).is_replication_paused_by_id(repl_id):
-                RestConnection(src_master).pause_resume_repl_by_id(repl_id, REPL_PARAM.PAUSE_REQUESTED, 'false')
+            # by this replication's own id, which every caller passes as repl_id
+            if ops.is_paused(self, by_id=True):
+                ops.pause_resume_by_id(self, 'false')
         else:
-            if RestConnection(src_master).is_replication_paused(
-                    self.__from_bucket.name, self.__to_bucket.name):
+            if ops.is_paused(self, by_id=False):
                 self.set_xdcr_param(
                 REPL_PARAM.PAUSE_REQUESTED,
                 'false',
@@ -1739,6 +1764,16 @@ class XDCReplication:
     def cancel(self, rest, rest_all_repl):
         rest.stop_replication(rest_all_repl["cancelURI"])
         self.__validate_cancel_event()
+
+
+# Memory every Capella cluster keeps for the xdcr_anchor bucket; test buckets share the rest of the quota.
+CAPELLA_ANCHOR_QUOTA_MB = 100
+# Create-only bucket on each Capella cluster of a pair. Its sentinel replication keeps the pair peered between tests.
+CAPELLA_ANCHOR_BUCKET = "xdcr_anchor"
+# What a Capella cleanup looks for: the names the create_*_buckets methods give.
+CAPELLA_CLEANUP_CANDIDATES = tuple(
+    name for name in ["default"] + ["sasl_bucket_%d" % i for i in range(1, 11)]
+    + ["standard_bucket_%d" % i for i in range(1, 11)] if CAPELLA_TEST_BUCKET_RE.match(name))
 
 
 class CouchbaseCluster:
@@ -1780,6 +1815,33 @@ class CouchbaseCluster:
         # True when this cluster has client-cert auth enabled. XDCR remote-cluster
         # refs only present a client cert when the *destination* cluster has it on.
         self.__client_cert_auth = False
+        # Per-cluster run target (on-prem or Capella), set by XDCRNewBaseTest.
+        self.__target = None
+        self.__xdcr_ops = None
+        self.strict_verify = False
+
+    def set_target(self, target):
+        self.__target = target
+        self.__xdcr_ops = None
+
+    @property
+    def target(self):
+        return self.__target
+
+    def __on_capella(self):
+        return self.__target is not None and self.__target.is_capella
+
+    @property
+    def xdcr_ops(self):
+        """Replication control for replications sourced from this cluster, picked by its target."""
+        if self.__xdcr_ops is None:
+            raise_if(self.__target is None,
+                     XDCRException("cluster %s has no target; call set_target() first" % self.__name))
+            self.__xdcr_ops = make_xdcr_ops(self)
+        return self.__xdcr_ops
+
+    def set_mem_quota(self, mb):
+        self.__mem_quota = mb
 
     def __str__(self):
         return "Couchbase Cluster: %s, Master Ip: %s" % (
@@ -1876,12 +1938,28 @@ class CouchbaseCluster:
                         % (cluster_name, self.__name))
         return None
 
+    def get_replication_by_bucket_names(self, src_bucket_name, dest_bucket_name, required=False):
+        """The first replication registered on this cluster, over its remote cluster references in order, from
+        bucket src_bucket_name to bucket dest_bucket_name. None if there is none, or XDCRException with
+        required=True."""
+        for remote_cluster_ref in self.__remote_clusters:
+            for repl in remote_cluster_ref.get_replications():
+                if repl.get_src_bucket().name == src_bucket_name and repl.get_dest_bucket().name == dest_bucket_name:
+                    return repl
+        if required:
+            raise XDCRException("Replication with Src bucket: {0} and Target bucket: {1} not found".format(
+                src_bucket_name, dest_bucket_name))
+        return None
+
     def init_cluster(self, disabled_consistent_view=None):
         """Initialize cluster.
         1. Initialize all nodes.
         2. Add all nodes to the cluster.
         3. Enable xdcr trace logs to easy debug for xdcr items mismatch issues.
         """
+        if self.__target is not None and self.__target.is_capella:
+            self.__init_capella_cluster()
+            return
         master = RestConnection(self.__master_node)
         self.enable_diag_eval_on_non_local_hosts(self.__master_node)
         self.__init_nodes(disabled_consistent_view=disabled_consistent_view)
@@ -1901,6 +1979,15 @@ class CouchbaseCluster:
                 if not status:
                     self.__log.info("Enabling audit ...")
                     audit_obj.setAuditEnable('true')
+
+    def __init_capella_cluster(self):
+        """The control plane provisions and joins Capella nodes and owns audit; only read the memory quota."""
+        quota = RestConnection(self.__master_node).get_pools_default().get("memoryQuota")
+        raise_if(quota is None,
+                 XDCRException("pools/default on Capella cluster %s has no memoryQuota" % self.__name))
+        self.set_mem_quota(int(quota) - CAPELLA_ANCHOR_QUOTA_MB)
+        self.__log.info("Capella cluster %s: memoryQuota %s MB, %s MB left for test buckets"
+                        % (self.__name, quota, self.__mem_quota))
 
     def enable_diag_eval_on_non_local_hosts(self, master):
         """
@@ -2062,6 +2149,14 @@ class CouchbaseCluster:
         @param cluster_run: True if test execution is single node cluster run else False.
         @param cluster_shutdown: True if Task (task.py) Scheduler needs to shutdown else False
         """
+        if self.__on_capella():
+            # the control plane owns Capella nodes, recoveries and rebalance: only test replications and buckets go
+            try:
+                self.cleanup_capella(CAPELLA_CLEANUP_CANDIDATES)
+            finally:
+                if cluster_shutdown:
+                    self.__clusterop.shutdown(force=True)
+            return
         try:
             self.__log.info("removing xdcr/nodes settings")
             rest = RestConnection(self.__master_node)
@@ -2105,6 +2200,75 @@ class CouchbaseCluster:
             except Exception as e:
                 self.__log.info(e)
 
+    def cleanup_capella(self, candidate_names):
+        """Remove test replications and buckets from this Capella cluster.
+        1. On every Capella cluster of the run, delete the replications whose source bucket is a candidate, so no
+           replication is left on a bucket that step 2 deletes.
+        2. Delete this cluster's candidate buckets that exist.
+        Only candidates matching CAPELLA_TEST_BUCKET_RE count. xdcr_anchor and its sentinel, database users,
+        allowlist entries and clusters are never deleted.
+        @param candidate_names: bucket names to look for.
+        """
+        names = [name for name in candidate_names if CAPELLA_TEST_BUCKET_RE.match(name)]
+        for ctx in self.__capella_run_contexts():
+            api = CapellaXdcrApi(ctx.client)
+            for repl in api.list(ctx.capella_cluster_id):
+                src_bucket = ((repl.get("source") or {}).get("bucket") or {}).get("name")
+                if src_bucket in names:
+                    self.__log.info("Deleting replication %s from bucket %s on Capella cluster %s"
+                                    % (repl.get("id"), src_bucket, ctx.name))
+                    api.delete(ctx.capella_cluster_id, repl["id"])
+        ctx = self.__target.context
+        for name in names:
+            if ctx.client.get_bucket(ctx.capella_cluster_id, name) is not None:
+                self.__log.info("Deleting bucket %s on Capella cluster %s" % (name, self.__name))
+                self.__target.delete_bucket(name)
+
+    def __capella_run_contexts(self):
+        """Contexts of every Capella cluster of the test (as resolved in setUp), this cluster's included."""
+        resolved = getattr(self.__target.test, "_capella_clusters", None) or {}
+        contexts = [ctx for _, ctx in sorted(resolved.items())]
+        if not any(ctx is self.__target.context for ctx in contexts):
+            contexts.append(self.__target.context)
+        return contexts
+
+    def __add_capella_bucket(self, bucket):
+        """Create `bucket`, the Bucket the on-prem path records, on Capella through the target. Wait until the
+        nodes serve it, record it, then create its scopes and collections as the on-prem path does.
+
+        Every setting is passed explicitly, because the Capella defaults differ from the REST ones, with the values
+        _create_bucket_params picks. That method is not called: for ephemeral buckets it reads the node versions
+        over admin REST and writes goxdcr internal settings over SSH.
+        """
+        # only names the Capella cleanup looks for, so a bucket created here can never be left behind
+        raise_if(bucket.name not in CAPELLA_CLEANUP_CANDIDATES,
+                 XDCRException("refusing to create bucket %s on Capella: not one of the test bucket names the "
+                               "Capella cleanup removes (CAPELLA_CLEANUP_CANDIDATES)" % bucket.name))
+        throttle_params = RestConnection.get_conf_bucket_throttle_params()
+        if throttle_params:
+            self.__log.info("Capella cluster %s: ignoring bucket throttle params %s for bucket %s, the control plane "
+                            "does not set them" % (self.__name, throttle_params, bucket.name))
+        bucket_type = TestInputSingleton.input.param("bucket_type", "membase")
+        eviction_policy = bucket.eviction_policy
+        if bucket_type == "ephemeral":
+            # _create_bucket_params ends at nruEviction for every ephemeral bucket on 6.0 and later
+            eviction_policy = EVICTION_POLICY.NRU_EVICTION
+        elif eviction_policy not in EVICTION_POLICY.CB:
+            eviction_policy = EVICTION_POLICY.VALUE_ONLY
+        create_params = {"ramQuotaMB": bucket.bucket_size, "replicaNumber": bucket.numReplicas,
+                         "bucketType": bucket_type, "evictionPolicy": eviction_policy, "flushEnabled": 1,
+                         "lww": bucket.lww, "storageBackend": bucket.bucket_storage}
+        if bucket.maxttl is not None:
+            create_params["maxTTL"] = bucket.maxttl
+        if bucket.numVBuckets is not None and bucket.bucket_storage == "magma" and bucket_type != "ephemeral":
+            create_params["numVBuckets"] = bucket.numVBuckets
+        self.__target.create_bucket(bucket.name, **create_params)
+        self.__target.wait_bucket_ready(bucket.name)
+        self.__buckets.append(bucket)
+        if self.scope_num or self.collection_num:
+            CollectionsRest(self.__master_node).async_create_scope_collection(
+                self.scope_num, self.collection_num, bucket.name)
+
     def create_sasl_buckets(
             self, bucket_size, num_buckets=1, num_replicas=1,
             eviction_policy=EVICTION_POLICY.VALUE_ONLY,
@@ -2118,6 +2282,19 @@ class CouchbaseCluster:
         @param bucket_priority: high/low etc.
         @param lww: conflict_resolution_type.
         """
+        if self.__on_capella():
+            for i in range(num_buckets):
+                self.__add_capella_bucket(
+                    Bucket(
+                        name="sasl_bucket_" + str(i + 1),
+                        num_replicas=num_replicas, bucket_size=bucket_size,
+                        eviction_policy=eviction_policy,
+                        bucket_priority=bucket_priority,
+                        lww=lww,
+                        maxttl=maxttl,
+                        bucket_storage=bucket_storage
+                    ))
+            return
         tasks = []
         for i in range(num_buckets):
             name = "sasl_bucket_" + str(i + 1)
@@ -2156,6 +2333,22 @@ class CouchbaseCluster:
         @param bucket_priority: high/low etc.
         @param lww: conflict_resolution_type.
         """
+        if self.__on_capella():
+            for i in range(num_buckets):
+                self.__add_capella_bucket(
+                    Bucket(
+                        name="standard_bucket_" + str(i + 1),
+                        num_replicas=num_replicas,
+                        bucket_size=bucket_size,
+                        port=STANDARD_BUCKET_PORT + i,
+                        eviction_policy=eviction_policy,
+                        bucket_priority=bucket_priority,
+                        lww=lww,
+                        maxttl=maxttl,
+                        bucket_storage=bucket_storage,
+                        numVBuckets=num_vbuckets,
+                    ))
+            return
         tasks = []
         for i in range(num_buckets):
             name = "standard_bucket_" + str(i + 1)
@@ -2202,6 +2395,20 @@ class CouchbaseCluster:
         @param bucket_priority: high/low etc.
         @param lww: conflict_resolution_type.
         """
+        if self.__on_capella():
+            self.__add_capella_bucket(
+                Bucket(
+                    name=BUCKET_NAME.DEFAULT,
+                    num_replicas=num_replicas,
+                    bucket_size=bucket_size,
+                    eviction_policy=eviction_policy,
+                    bucket_priority=bucket_priority,
+                    lww=lww,
+                    maxttl=maxttl,
+                    bucket_storage=bucket_storage,
+                    numVBuckets=num_vbuckets
+                ))
+            return
         bucket_params = self._create_bucket_params(
             server=self.__master_node,
             size=bucket_size,
@@ -2260,6 +2467,14 @@ class CouchbaseCluster:
         """Delete bucket with given name
         @param bucket_name: bucket name (string) to delete
         """
+        if self.__on_capella():
+            bucket_to_remove = self.get_bucket_by_name(bucket_name)
+            raise_if(not CAPELLA_TEST_BUCKET_RE.match(bucket_to_remove.name),
+                     XDCRException("refusing to delete bucket %s on Capella: not a test bucket name"
+                                   % bucket_to_remove.name))
+            self.__target.delete_bucket(bucket_to_remove.name)
+            self.__buckets.remove(bucket_to_remove)
+            return
         bucket_to_remove = self.get_bucket_by_name(bucket_name)
         self.__clusterop.bucket_delete(
             self.__master_node,
@@ -2597,6 +2812,11 @@ class CouchbaseCluster:
         and wait for 10 seconds.
         @param val: time in seconds.
         """
+        if self.__on_capella():
+            # exp_pager_stime is a memcached flush_param Capella does not let a test set; with nothing changed there
+            # is nothing to wait for. Tests that need expiry are skipped on Capella in verify_results.
+            self.__log.info("Capella cluster %s: expiry pager interval is not settable, skipping it" % self.__name)
+            return
         for bucket in self.__buckets:
             ClusterOperationHelper.flushctl_set(
                 self.__master_node,
@@ -3068,9 +3288,7 @@ class CouchbaseCluster:
         values = []
         for remote_ref in self.get_remote_clusters():
             for repl in remote_ref.get_replications():
-                src_bucket = repl.get_src_bucket()
-                dst_bucket = repl.get_dest_bucket()
-                value = RestConnection(self.__master_node).get_xdcr_param(src_bucket.name, dst_bucket.name, param)
+                value = self.xdcr_ops.get_setting(repl, param)
                 print("{} is {} for {}".format(param, value, remote_ref))
                 values.append(value)
         return values
@@ -3082,9 +3300,7 @@ class CouchbaseCluster:
         """
         for remote_ref in self.get_remote_clusters():
             for repl in remote_ref.get_replications():
-                src_bucket = repl.get_src_bucket()
-                dst_bucket = repl.get_dest_bucket()
-                RestConnection(self.__master_node).set_xdcr_param(src_bucket.name, dst_bucket.name, param, value)
+                self.xdcr_ops.set_setting(repl, param, value)
 
                 expected_results = {
                     "real_userid:source": "ns_server",
@@ -3362,6 +3578,8 @@ class CouchbaseCluster:
         curr_time = time.time()
         end_time = curr_time + timeout
         rest = RestConnection(self.__master_node)
+        if self.strict_verify:
+            return self.__wait_for_dcp_queue_drain_strict(rest, end_time)
         buckets = copy.copy(self.get_buckets())
         for bucket in buckets:
             try:
@@ -3387,6 +3605,45 @@ class CouchbaseCluster:
                 return False
         return True
 
+    def __wait_for_dcp_queue_drain_strict(self, rest, end_time):
+        """wait_for_dcp_queue_drain in strict mode: poll every bucket until its queue is 0, or fail at end_time.
+        The lenient loop reads each bucket once, and skips the bucket after one that drained.
+        No DCP stats count as drained, except on a bucket a registered replication replicates from. There, and after
+        any other error while reading the stats, the bucket is polled again until end_time.
+        @return: True if every bucket reached 0 else False.
+        """
+        for bucket in self.get_buckets():
+            while True:
+                try:
+                    mutations = int(rest.get_dcp_queue_size(bucket.name))
+                except KeyError:
+                    if bucket.name not in self.__outbound_source_buckets():
+                        self.__log.info(
+                            "No XDCR DCP stats on %s for %s, treating as drained" %
+                            (self.__name, bucket.name))
+                        break
+                    mutations = None
+                    self.__log.warning(
+                        "No XDCR DCP stats yet on %s for %s, which a registered replication replicates from" %
+                        (self.__name, bucket.name))
+                except Exception as e:
+                    mutations = None
+                    self.__log.warning("Could not read the dcp queue size on %s for %s: %s" %
+                                       (self.__name, bucket.name, e))
+                else:
+                    self.__log.info(
+                        "Current dcp queue size on %s for %s is %s" %
+                        (self.__name, bucket.name, mutations))
+                if mutations == 0:
+                    break
+                if time.time() >= end_time:
+                    self.__log.error(
+                        "Timeout occurs while waiting for dcp queue to drain on %s for %s: %s items left" %
+                        (self.__name, bucket.name, mutations))
+                    return False
+                time.sleep(5)
+        return True
+
     def wait_for_outbound_mutations(self, timeout=600):
         """Wait for Outbound mutations to reach 0.
         @return: True if mutations reached to 0 else False.
@@ -3401,9 +3658,21 @@ class CouchbaseCluster:
                 try:
                     mutations = int(rest.get_xdc_queue_size(bucket.name))
                 except KeyError:
+                    if self.strict_verify and bucket.name in self.__outbound_source_buckets():
+                        # strict: not drained yet, poll again until the timeout
+                        self.__log.warning(
+                            "No outbound XDCR replication stats yet on %s for %s, which a registered replication "
+                            "replicates from" % (self.__name, bucket.name))
+                        continue
                     self.__log.info(
                         "No outbound XDCR replication stats on %s for %s, treating as 0" %
                         (self.__name, bucket.name))
+                except Exception as e:
+                    if not self.strict_verify:
+                        raise
+                    self.__log.warning("Could not read outbound mutations on %s for %s: %s" %
+                                       (self.__name, bucket.name, e))
+                    continue
                 self.__log.info(
                     "Current Outbound mutations on cluster node: %s for bucket %s is %s" %
                     (self.__name, bucket.name, mutations))
@@ -3411,6 +3680,11 @@ class CouchbaseCluster:
                     found = found + 1
             if found == len(self.__buckets):
                 break
+            if self.strict_verify and time.time() >= curr_time + timeout:
+                # strict polls again after a failed read, so slow reads must not stretch the passes counted below
+                self.__log.error(
+                    "Timeout occurred while waiting for mutations to be replicated")
+                return False
             time.sleep(5)
             end_time = end_time - 5
         else:
@@ -3421,6 +3695,11 @@ class CouchbaseCluster:
                 "Timeout occurred while waiting for mutations to be replicated")
             return False
         return True
+
+    def __outbound_source_buckets(self):
+        """Names of the buckets a replication registered on this cluster replicates from."""
+        return {repl.get_src_bucket().name
+                for ref in self.get_remote_clusters() for repl in ref.get_replications()}
 
     def sleep(self, timeout=1, message=""):
         self.log.info("sleep for {0} secs. {1} ...".format(timeout, message))
@@ -3477,6 +3756,31 @@ class Utility:
         return "remote_cluster_" + src_cluster_name + "-" + dest_cluster_name
 
 
+class DeletedKeyRevIdTask(VerifyRevIdTask):
+    """VerifyRevIdTask over the first `sample` deleted keys of the source kv_store, and no valid keys.
+
+    The Capella default max_verify caps a RevID task at max_verify keys, valid keys first, so it never reaches a
+    deleted key and an unreplicated delete passes. verify_rev_ids runs this task beside the capped one. The key
+    lists stay whole, so the base class classifies a missing key exactly as it does today; only the iteration is
+    narrowed. The capped task keeps the closing source item-count check, which this task skips: it has no valid
+    keys of its own to compare with.
+    """
+
+    def __init__(self, src_server, dest_server, bucket, src_kv_store, dest_kv_store, sample, compression=True):
+        VerifyRevIdTask.__init__(self, src_server, dest_server, bucket, src_kv_store, dest_kv_store,
+                                 compression=compression)
+        self.num_deleted_keys = min(sample, self.num_deleted_keys)
+        # VerifyRevIdTask.__next__ checks src_deleted_keys[itr - num_valid_keys] once itr passes the valid keys
+        self.itr = self.num_valid_keys
+
+    def has_next(self):
+        if self.itr < self.num_valid_keys + self.num_deleted_keys and self.err_count < self.max_err_count:
+            return True
+        self.log.info("RevId Verification : {0} deleted items have been verified"
+                      .format(self.itr - self.num_valid_keys))
+        return False
+
+
 class XDCRNewBaseTest(unittest.TestCase):
 
     # testrunner dispatches suite_tearDown as a pseudo-test on the class of the
@@ -3499,6 +3803,7 @@ class XDCRNewBaseTest(unittest.TestCase):
         self.log = logger.Logger.get_logger()
         self.__init_logger()
         self.__cb_clusters = []
+        self.__resolve_capella()
         self.__cluster_op = Cluster()
         self.__init_parameters()
         self.filter_exp = {}
@@ -3526,6 +3831,52 @@ class XDCRNewBaseTest(unittest.TestCase):
 
     def __is_cluster_run(self):
         return len({server.ip for server in self._input.servers}) == 1
+
+    def __resolve_capella(self):
+        """Resolve the Capella clusters [capella] clusters declares. On-prem INIs declare none: nothing else runs."""
+        positions = capella_positions(self._input)
+        if not positions:
+            self._capella_clusters = {}
+            return
+        if self._input.param("capella_run", False):
+            raise XDCRException(
+                "capella_run cannot be combined with [capella] clusters: capella_run swaps every RestConnection "
+                "to one global Capella cluster ID, while XDCR needs one cluster per position. Drop capella_run; "
+                "[capella] clusters alone declares the Capella clusters.")
+        chain_length = int(self._input.param("chain_length", 2))
+        onprem_positions = [pos for pos in range(1, chain_length + 1) if pos not in positions]
+        if onprem_positions:
+            raise CapellaConfigError(
+                "mixed on-prem and Capella clusters are phase 2 and do not work yet: [capella] clusters declares "
+                "positions %s, so positions %s of chain_length=%d would be on-prem. Declare every position in "
+                "[capella] clusters, or run on-prem without [capella] clusters."
+                % (sorted(positions), onprem_positions, chain_length))
+        workdir = self._input.param("logs_folder", None)
+        if not workdir or not os.path.isdir(workdir):
+            workdir = tempfile.mkdtemp(prefix="xdcr-capella-")
+        self._capella_clusters = resolve_capella_clusters(
+            self._input, workdir=workdir, runner_cidr=self._input.param("capella_runner_cidr", None))
+        previous = (CbServer.use_https, CbServer.rest_username, CbServer.rest_password)
+
+        def restore():
+            CbServer.use_https, CbServer.rest_username, CbServer.rest_password = previous
+        # process-wide settings: restored after the test, once the Capella cleanup has used them
+        self.addCleanup(restore)
+        # Capella only serves TLS, and the database user is the only REST/SDK/memcached identity it accepts
+        CbServer.use_https = True
+        CbServer.rest_username, CbServer.rest_password = db_credentials(self._input)
+
+    @staticmethod
+    def __on_capella(cluster):
+        return cluster.target is not None and cluster.target.is_capella
+
+    @property
+    def target(self):
+        """The run target of C1, the head of the chain."""
+        return self.get_cb_clusters()[0].target
+
+    def _strict_verify_default(self):
+        return bool(self._capella_clusters) or self._input.param("strict_verify", False)
 
     def tearDown(self):
         if self.validate_systemeventlog:
@@ -3575,6 +3926,8 @@ class XDCRNewBaseTest(unittest.TestCase):
                 .format(self.__case_number, self._testMethodName))
             for cb_cluster in self.__cb_clusters:
                 cb_cluster.cleanup_cluster(self, from_rest=True)
+            # tearDown cleaned every cluster, so _capella_cleanup_all has nothing left to do
+            self._teardown_cleaned_up = True
             self.log.info(
                 "====  XDCRNewbasetests cleanup is finished for test #{0} {1} ==="
                 .format(self.__case_number, self._testMethodName))
@@ -3614,6 +3967,10 @@ class XDCRNewBaseTest(unittest.TestCase):
 
     def add_user(self, id="cbadminbucket", name="cbadminbucket", password="password", roles="admin"):
         for i in range(1, len(self.__cb_clusters) + 1):
+            if self.__on_capella(self.get_cb_cluster_by_name('C' + str(i))):
+                # Capella database users come from the control plane (resolve_capella_clusters)
+                self.log.info("Not adding user {} on Capella cluster C{}".format(name, i))
+                continue
             self.log.info("Adding user: {} with roles: {}".format(name, roles))
             # Add built-in user
             testuser = [{'id': id, 'name': name, 'password': password}]
@@ -3652,25 +4009,23 @@ class XDCRNewBaseTest(unittest.TestCase):
         collection_num = BUCKET_COLLECTIONS_DENSITY(collection_density).num_collections
         if scope_num or collection_num:
             self._num_items = BUCKET_COLLECTIONS_DENSITY(collection_density).num_docs
-        counter = 1
-        for _, nodes in self._input.clusters.items():
-            cluster_nodes = copy.deepcopy(nodes)
-            if len(self.__cb_clusters) == int(self.__chain_length):
-                break
-            self.__cb_clusters.append(
-                CouchbaseCluster(
-                    "C%s" % counter, cluster_nodes,
-                    self.log, use_hostnames, sdk_compression=sdk_compression,
-                    use_java_sdk=self._use_java_sdk, scope_num=scope_num,
-                    collection_num=collection_num))
-            counter += 1
+        self.__build_clusters(use_hostnames, sdk_compression, scope_num, collection_num)
+        if self._capella_clusters:
+            # unittest runs cleanups even when setUp fails, so a setUp that fails halfway leaves no test bucket behind
+            self.addCleanup(self._capella_cleanup_all)
+        if self._capella_clusters:
+            self.__ensure_capella_sentinels()
 
         self.__cleanup_previous()
         self.__init_clusters()
 
-        self.builtin_user_id = self._input.param("builtin_user_id", "cbadminbucket")
-        self.builtin_user_name = self._input.param("builtin_user_name", "cbadminbucket")
-        self.builtin_user_password = self._input.param("builtin_user_password", "password")
+        builtin_user, builtin_password = "cbadminbucket", "password"
+        if self._capella_clusters:
+            # the database user exists on every Capella cluster; on-prem clusters get it from add_user
+            builtin_user, builtin_password = db_credentials(self._input)
+        self.builtin_user_id = self._input.param("builtin_user_id", builtin_user)
+        self.builtin_user_name = self._input.param("builtin_user_name", builtin_user)
+        self.builtin_user_password = self._input.param("builtin_user_password", builtin_password)
         self.builtin_user_roles = self._input.param("builtin_user_roles", "admin")
         self.add_user(self.builtin_user_id, self.builtin_user_name,
                       self.builtin_user_password, self.builtin_user_roles)
@@ -3704,7 +4059,93 @@ class XDCRNewBaseTest(unittest.TestCase):
         if self.validate_systemeventlog:
             self._systemeventlog.set_test_start_time()
 
+    def __build_clusters(self, use_hostnames=False, sdk_compression=True, scope_num=0, collection_num=0):
+        """Build C1..C<chain_length>. A position in [capella] clusters takes its Capella context, every
+        other position the next [clusterN] section in INI order. Each cluster gets its own run target.
+        """
+        onprem_clusters = list(self._input.clusters.values())
+        chain_length = int(self.__chain_length)
+        if not self._capella_clusters:
+            # an INI with fewer [clusterN] sections than chain_length builds the clusters it has
+            chain_length = min(chain_length, len(onprem_clusters))
+        for pos, nodes, ctx in merge_cluster_positions(onprem_clusters, self._capella_clusters, chain_length):
+            cluster_nodes = ctx.servers if ctx is not None else copy.deepcopy(nodes)
+            cluster = CouchbaseCluster(
+                "C%s" % pos, cluster_nodes,
+                self.log, use_hostnames, sdk_compression=sdk_compression,
+                use_java_sdk=self._use_java_sdk, scope_num=scope_num,
+                collection_num=collection_num)
+            cluster.set_target(ClusterRunTarget(
+                self, ctx if ctx is not None else ClusterContext("C%d" % pos, cluster_nodes)))
+            cluster.strict_verify = self._strict_verify
+            self.__cb_clusters.append(cluster)
+
+    def _capella_cleanup_all(self):
+        """Remove the test replications and buckets from every Capella cluster of the run. Registered with
+        addCleanup, so it also runs when setUp fails halfway, which skips tearDown. Best effort, like tearDown: a
+        failure is logged and the other clusters are still cleaned; the next setUp cleans again and fails loudly."""
+        # as tearDown: stop-on-failure keeps a failed test's state for inspection
+        if self.__is_cleanup_needed() or self._input.param("skip_cleanup", False):
+            self.log.warning("CAPELLA CLEANUP WAS SKIPPED")
+            return
+        if getattr(self, "_teardown_cleaned_up", False):
+            return
+        for cluster in self.__cb_clusters:
+            if not self.__on_capella(cluster):
+                continue
+            try:
+                cluster.cleanup_capella(CAPELLA_CLEANUP_CANDIDATES)
+            except Exception as e:
+                self.log.warning("Capella cleanup of %s failed: %s" % (cluster.get_name(), e))
+
+    def __ensure_capella_sentinels(self):
+        """Keep every pair of Capella clusters peered across tests: xdcr_anchor on both, and a running xdcr_anchor
+        replication from the lower position to the higher. Both are create-only: an existing one is reused, and no
+        cleanup deletes either."""
+        capella = [cluster for cluster in self.__cb_clusters if self.__on_capella(cluster)]
+        if len(capella) < 2:
+            return
+        for cluster in capella:
+            self.__ensure_capella_anchor(cluster)
+        for i, low in enumerate(capella):
+            for high in capella[i + 1:]:
+                self.__ensure_capella_sentinel(low, high)
+
+    def __ensure_capella_anchor(self, cluster):
+        ctx = cluster.target.context
+        if ctx.client.get_bucket(ctx.capella_cluster_id, CAPELLA_ANCHOR_BUCKET) is not None:
+            return
+        self.log.info("Creating bucket %s on Capella cluster %s" % (CAPELLA_ANCHOR_BUCKET, cluster.get_name()))
+        # through the client, not the target, which would record it in created_buckets
+        ctx.client.create_bucket(ctx.capella_cluster_id, {
+            "name": CAPELLA_ANCHOR_BUCKET, "memoryAllocationInMb": CAPELLA_ANCHOR_QUOTA_MB, "replicas": 1,
+            "type": "couchbase", "evictionPolicy": EVICTION_POLICY.FULL_EVICTION,
+            "bucketConflictResolution": "seqno", "durabilityLevel": "none", "storageBackend": "couchstore"})
+        cluster.target.wait_bucket_ready(CAPELLA_ANCHOR_BUCKET)
+
+    def __ensure_capella_sentinel(self, low, high):
+        src, tgt = low.target.context, high.target.context
+        api = CapellaXdcrApi(src.client)
+        found = api.find(src.capella_cluster_id, CAPELLA_ANCHOR_BUCKET, tgt.capella_cluster_id, CAPELLA_ANCHOR_BUCKET)
+        if found is None:
+            self.log.info("Creating the sentinel replication %s %s -> %s"
+                          % (CAPELLA_ANCHOR_BUCKET, low.get_name(), high.get_name()))
+            repl_id = api.wait_job(src.capella_cluster_id, api.create_async(
+                src.capella_cluster_id, CAPELLA_ANCHOR_BUCKET, tgt.capella_cluster_id, CAPELLA_ANCHOR_BUCKET, {}))
+        else:
+            repl_id = found["id"]
+            status = str(found.get("status") or "").lower()
+            if status == "running":
+                return
+            self.log.info("Sentinel replication %s %s -> %s is %s, waiting for it to run"
+                          % (CAPELLA_ANCHOR_BUCKET, low.get_name(), high.get_name(), status))
+            if status == "paused":
+                api.start(src.capella_cluster_id, repl_id)
+        api.wait_status(src.capella_cluster_id, repl_id, {"running"})
+
     def __init_parameters(self):
+        # WAN-sized defaults for runs with Capella clusters; an explicit param always wins
+        capella = bool(self._capella_clusters)
         self.__case_number = self._input.param("case_number", 0)
         self.__topology = self._input.param("ctopology", TOPOLOGY.CHAIN)
         # complex topology tests (> 2 clusters must specify chain_length >2)
@@ -3714,7 +4155,7 @@ class XDCRNewBaseTest(unittest.TestCase):
         self.__num_stand_buckets = self._input.param("standard_buckets", 0)
 
         self.__eviction_policy = self._input.param("eviction_policy", 'fullEviction')
-        self.__bucket_storage = self._input.param("bucket_storage", 'magma')
+        self.__bucket_storage = self._input.param("bucket_storage", 'couchstore' if capella else 'magma')
         self.__mixed_priority = self._input.param("mixed_priority", None)
 
         self.__lww = self._input.param("lww", 0)
@@ -3738,7 +4179,7 @@ class XDCRNewBaseTest(unittest.TestCase):
         # Ensure to change other tests too.
         self._demand_encryption = self._input.param(
             "demand_encryption",
-            False)
+            capella)
         self._num_replicas = self._input.param("replicas", 1)
         self._create_default_bucket = self._input.param("default_bucket", True)
         self._rdirection = self._input.param("rdirection",
@@ -3769,7 +4210,11 @@ class XDCRNewBaseTest(unittest.TestCase):
         self._active_resident_threshold = \
             self._input.param("active_resident_threshold", 100)
         CHECK_AUDIT_EVENT.CHECK = self._input.param("verify_audit", 0)
-        self._max_verify = self._input.param("max_verify", 100000)
+        self._max_verify = self._input.param("max_verify", 500 if capella else 100000)
+        # The Capella default stops after max_verify valid keys and never reaches a deleted one, so verify_rev_ids
+        # also checks up to max_verify deleted keys. On-prem and an explicit max_verify keep today's checks.
+        self._deleted_revid_sample = self._max_verify if capella and "max_verify" not in self._input.test_params \
+            else 0
         self._sdk_compression = self._input.param("sdk_compression", True)
         self._evict_with_compactor = self._input.param("evict_with_compactor", False)
         self._replicator_role = self._input.param("replicator_role", False)
@@ -3778,20 +4223,25 @@ class XDCRNewBaseTest(unittest.TestCase):
         self._multiple_ca = self._input.param("multiple_ca", None)
         self._client_cert = self._input.param("client_cert", None)
         self._client_key = self._input.param("client_key", None)
-        self._use_https = self._input.param("use_https", False)
+        self._use_https = self._input.param("use_https", capella)
         self._version_pruning_window_hrs = self._input.param("version_pruning_window_hrs", None)
         self._enable_cross_cluster_versioning = self._input.param("enable_cross_cluster_versioning", None)
         self.variable_vbuckets_test = self._input.param("variable_vbucket_test", False)
+        self._strict_verify = self._strict_verify_default()
 
     def __initialize_error_count_dict(self):
         """
             initializes self.__error_count_dict with ip, error and err count
             like {ip1: {"panic": 2, "KEY_ENOENT":3}}
         """
+        log_servers = self.__log_servers()
+        if not log_servers:
+            self.__log_goxdcr_check_skipped("goxdcr.log error counts")
+            return
         if not self.__is_cluster_run():
-            goxdcr_log = NodeHelper.get_goxdcr_log_dir(self._input.servers[0])\
+            goxdcr_log = NodeHelper.get_goxdcr_log_dir(log_servers[0])\
                      + '/goxdcr.log*'
-        for node in self._input.servers:
+        for node in log_servers:
             if self.__is_cluster_run():
                 goxdcr_log = NodeHelper.get_goxdcr_log_dir(node)\
                      + '/goxdcr.log*'
@@ -3806,10 +4256,14 @@ class XDCRNewBaseTest(unittest.TestCase):
             initializes self.__error_count_dict with ip, repl restart count
             like {{ip1: 3}, {ip2: 4}}
         """
+        log_servers = self.__log_servers()
+        if not log_servers:
+            self.__log_goxdcr_check_skipped("replication restart counts")
+            return
         if not self.__is_cluster_run():
-            goxdcr_log = NodeHelper.get_goxdcr_log_dir(self._input.servers[0])\
+            goxdcr_log = NodeHelper.get_goxdcr_log_dir(log_servers[0])\
                      + '/goxdcr.log*'
-        for node in self._input.servers:
+        for node in log_servers:
             if self.__is_cluster_run():
                 goxdcr_log = NodeHelper.get_goxdcr_log_dir(node)\
                      + '/goxdcr.log*'
@@ -3818,6 +4272,15 @@ class XDCRNewBaseTest(unittest.TestCase):
                                             "Try to fix Pipeline",
                                             goxdcr_log)
         self.log.info(self._repl_restart_count_dict)
+
+    def __log_servers(self):
+        """Servers whose goxdcr.log can be read over SSH; Capella nodes are hosted on cloud and have no shell."""
+        return [s for s in self._input.servers if not getattr(s, "hosted_on_cloud", False)]
+
+    def __log_goxdcr_check_skipped(self, check):
+        self.log.info("Skipping %s: no on-prem server to read goxdcr.log on; Capella clusters: %s"
+                      % (check, ", ".join("%s (%s)" % (ctx.name, ctx.capella_cluster_id)
+                                          for _, ctx in sorted(self._capella_clusters.items())) or "none"))
 
     def __cleanup_previous(self):
         for cluster in self.__cb_clusters:
@@ -3833,6 +4296,8 @@ class XDCRNewBaseTest(unittest.TestCase):
             None)
         for cluster in self.__cb_clusters:
             cluster.init_cluster(disabled_consistent_view)
+            if self.__on_capella(cluster):
+                continue
             # DCP is served by every node of the cluster, so the node level
             # throttle settings go on all of them, source and target alike.
             # No-op unless a throttle param was passed in the conf
@@ -4351,15 +4816,16 @@ class XDCRNewBaseTest(unittest.TestCase):
     def setup_xdcr(self):
         if self._enable_cross_cluster_versioning != None or self._version_pruning_window_hrs != None:
             for cb_cluster in self.__cb_clusters:
-                rest1 = RestConnection(cb_cluster.get_master_node())
                 for bucket in cb_cluster.get_buckets():
+                    # Capella buckets go by name; on-prem change_bucket_props keeps getting the Bucket object
+                    target_bucket = bucket.name if self.__on_capella(cb_cluster) else bucket
                     self.log.info("Mobile settings: Enable cross cluster versioning: {0}, Version pruning window hours: {1}".format(self._enable_cross_cluster_versioning, self._version_pruning_window_hrs))
                     if self._enable_cross_cluster_versioning != None:
-                        test = rest1.change_bucket_props(bucket, enableCrossClusterVersioning=str(self._enable_cross_cluster_versioning).lower())
-                        self.log.info("{0}".format(test))
+                        cb_cluster.target.update_bucket(target_bucket, enableCrossClusterVersioning=str(self._enable_cross_cluster_versioning).lower())
+                        self.log.info("enableCrossClusterVersioning set on {0} {1}".format(cb_cluster.get_name(), bucket.name))
                     if self._version_pruning_window_hrs != None and self._version_pruning_window_hrs >= 24:
-                        test = rest1.change_bucket_props(bucket, versionPruningWindowHrs=self._version_pruning_window_hrs)
-                        self.log.info("{0}".format(test))
+                        cb_cluster.target.update_bucket(target_bucket, versionPruningWindowHrs=self._version_pruning_window_hrs)
+                        self.log.info("versionPruningWindowHrs set on {0} {1}".format(cb_cluster.get_name(), bucket.name))
         self.set_xdcr_topology()
         # Adding for MB-41318
         time.sleep(10)
@@ -4384,10 +4850,9 @@ class XDCRNewBaseTest(unittest.TestCase):
         if not throttle_params:
             return
         for cluster in self.get_cb_clusters():
-            rest = RestConnection(cluster.get_master_node())
             self.log.info("Applying throttle params on {}: {}".format(
                 cluster.get_name(), throttle_params))
-            rest.set_global_xdcr_params(throttle_params)
+            cluster.xdcr_ops.set_global_settings(throttle_params)
 
     def setup_xdcr_and_load(self):
         self.setup_xdcr()
@@ -4413,14 +4878,14 @@ class XDCRNewBaseTest(unittest.TestCase):
             verify: Whether to read back and verify the value
         """
         for cb_cluster in self.__cb_clusters:
-            master_node = cb_cluster.get_master_node()
-            rest = RestConnection(master_node)
-
             try:
                 self.log.info("Setting global {} = {} on cluster {}".format(
                     param, value, cb_cluster.get_name()))
-                rest.set_global_xdcr_param(param, value)
+                cb_cluster.xdcr_ops.set_global_setting(param, value)
 
+            except UnsupportedOnTarget:
+                # a skip (a SkipTest) on a target without global settings, not a failure
+                raise
             except Exception as e:
                 error_msg = "Failed to set global {} on {}: {}".format(
                     param, cb_cluster.get_name(), str(e))
@@ -4501,6 +4966,18 @@ class XDCRNewBaseTest(unittest.TestCase):
                         max_verify=self._max_verify,
                         compression=self._sdk_compression)
                 tasks.append(task_info)
+                # only when the source has deleted keys: the task opens its own clients on every node
+                if self._deleted_revid_sample and repl.get_src_bucket().kvs[kv_store].key_set()[1]:
+                    deleted_task = DeletedKeyRevIdTask(
+                        repl.get_src_cluster().get_master_node(),
+                        repl.get_dest_cluster().get_master_node(),
+                        repl.get_src_bucket(),
+                        repl.get_src_bucket().kvs[kv_store],
+                        repl.get_dest_bucket().kvs[kv_store],
+                        self._deleted_revid_sample,
+                        compression=self._sdk_compression)
+                    self.__cluster_op.task_manager.schedule(deleted_task)
+                    tasks.append(deleted_task)
         for task in tasks:
             if self._dgm_run:
                 task.result()
@@ -4615,10 +5092,14 @@ class XDCRNewBaseTest(unittest.TestCase):
         were found on any of the goxdcr.logs
         """
         error_found_logger = []
+        log_servers = self.__log_servers()
+        if not log_servers:
+            self.__log_goxdcr_check_skipped("goxdcr.log error check")
+            return error_found_logger
         if not self.__is_cluster_run():
-            goxdcr_log = NodeHelper.get_goxdcr_log_dir(self._input.servers[0])\
+            goxdcr_log = NodeHelper.get_goxdcr_log_dir(log_servers[0])\
                      + '/goxdcr.log*'
-        for node in self._input.servers:
+        for node in log_servers:
             if self.__is_cluster_run():
                 goxdcr_log = NodeHelper.get_goxdcr_log_dir(node)\
                      + '/goxdcr.log*'
@@ -4646,10 +5127,14 @@ class XDCRNewBaseTest(unittest.TestCase):
         """
         repl_restart_fail = self._input.param("fail_repl_restart", False)
         restarted = False
+        log_servers = self.__log_servers()
+        if not log_servers:
+            self.__log_goxdcr_check_skipped("replication restart check")
+            return
         if not self.__is_cluster_run():
-            goxdcr_log = NodeHelper.get_goxdcr_log_dir(self._input.servers[0])\
+            goxdcr_log = NodeHelper.get_goxdcr_log_dir(log_servers[0])\
                      + '/goxdcr.log*'
-        for node in self._input.servers:
+        for node in log_servers:
             if self.__is_cluster_run():
                 goxdcr_log = NodeHelper.get_goxdcr_log_dir(node)\
                      + '/goxdcr.log*'
@@ -5225,7 +5710,19 @@ class XDCRNewBaseTest(unittest.TestCase):
                     "%d collections still missing on dest" % (timeout, len(missing)))
         return False
 
+    def __registered_replication_count(self):
+        return sum(len(ref.get_replications())
+                   for cluster in self.__cb_clusters for ref in cluster.get_remote_clusters())
+
+    def __check_verification_target(self):
+        """Checks verify_results and _wait_for_replication_to_catchup run before any wait: in strict mode, fail
+        when no replication is registered, as the verification would check nothing.
+        """
+        if self._strict_verify and not self.__registered_replication_count():
+            self.fail("strict_verify: no replications registered, so there is nothing to verify")
+
     def _wait_for_replication_to_catchup(self, timeout=1200, fetch_bucket_stats_by="minute", exclude_paths=[]):
+        self.__check_verification_target()
 
         _count1 = _count2 = 0
         for cb_cluster in self.__cb_clusters:
@@ -5269,16 +5766,25 @@ class XDCRNewBaseTest(unittest.TestCase):
                         # and _system._mobile, which are NOT replicated. Subtract them from
                         # both sides so we compare replicated-item totals. Nodes missing
                         # these collections contribute zero.
-                        for node in cb_cluster.get_nodes():
-                            collections_info = self.get_collection_info(bucket, node)[0]
-                            self.log.info(collections_info)
-                            _count1 -= collections_info.get("_query", 0)
-                            _count1 -= collections_info.get("_mobile", 0)
-                        for node in remote_cluster.get_dest_cluster().get_nodes():
-                            dest_collections_info = self.get_collection_info(bucket, node)[0]
-                            self.log.info(dest_collections_info)
-                            _count2 -= dest_collections_info.get("_query", 0)
-                            _count2 -= dest_collections_info.get("_mobile", 0)
+                        # The per-node counts come from cbstats over SSH, which a cloud-hosted (Capella) node does
+                        # not allow. There this diagnostic step is skipped, on both sides, and the timeout fails
+                        # below instead of skipping the test.
+                        cloud_hosted = any(getattr(node, "hosted_on_cloud", False) for node in
+                                           cb_cluster.get_nodes() + remote_cluster.get_dest_cluster().get_nodes())
+                        if cloud_hosted:
+                            self.log.warning("Not subtracting _system collection counts: cbstats needs SSH, which "
+                                             "a cloud-hosted node does not allow")
+                        else:
+                            for node in cb_cluster.get_nodes():
+                                collections_info = self.get_collection_info(bucket, node)[0]
+                                self.log.info(collections_info)
+                                _count1 -= collections_info.get("_query", 0)
+                                _count1 -= collections_info.get("_mobile", 0)
+                            for node in remote_cluster.get_dest_cluster().get_nodes():
+                                dest_collections_info = self.get_collection_info(bucket, node)[0]
+                                self.log.info(dest_collections_info)
+                                _count2 -= dest_collections_info.get("_query", 0)
+                                _count2 -= dest_collections_info.get("_mobile", 0)
 
                         self.log.info(f"Count1: {_count1}, Count2: {_count2}")
 
@@ -5317,13 +5823,16 @@ class XDCRNewBaseTest(unittest.TestCase):
                         if _count1 == _count2:
                             self.log.info("Replication caught up for bucket {0}: {1}".format(bucket.name, _count1))
                             break
-                        for node in cb_cluster.get_nodes():
-                            self.log.info(f"Node {node.ip}")
-                            collections_info = self.get_collection_info(bucket, node)[0]
-                            self.log.info(f"Collections info for bucket {node.ip}: {collections_info}")
+                        if not cloud_hosted:
+                            for node in cb_cluster.get_nodes():
+                                self.log.info(f"Node {node.ip}")
+                                collections_info = self.get_collection_info(bucket, node)[0]
+                                self.log.info(f"Collections info for bucket {node.ip}: {collections_info}")
                         self.fail("Not all items replicated in {0} sec for {1} "
                                 "bucket. on source cluster:{2}, on dest:{3}".\
-                            format(timeout, bucket.name, _count1, _count2))
+                            format(timeout, bucket.name, _count1, _count2)
+                            + ("; the _system collection adjustment was unavailable on this target"
+                               if cloud_hosted else ""))
 
     def _wait_for_dest_to_stabilize(self, dest_cluster, bucket_name,
                                     min_items=1, stable_window_s=60,
@@ -5544,7 +6053,10 @@ class XDCRNewBaseTest(unittest.TestCase):
             4. Wait for Items counts equal to kv_store size of buckets.
             5. Verify items value on each bucket.
             6. Verify Revision id of each item.
+        In strict mode (Capella clusters or strict_verify) a drain that does not finish and any error while
+        waiting or checking items fail the test instead of being logged.
         """
+        self.__check_verification_target()
         skip_key_validation = self._input.param("skip_key_validation", False)
         skip_meta_validation = self._input.param("skip_meta_validation", True)
         skip_collection_key_validation = True
@@ -5554,6 +6066,8 @@ class XDCRNewBaseTest(unittest.TestCase):
             skip_key_validation = True
         src_dcp_queue_drained = False
         dest_dcp_queue_drained = False
+        src_outbound_drained = False
+        dest_outbound_drained = False
         src_active_passed = False
         src_replica_passed = False
         dest_active_passed = False
@@ -5582,11 +6096,20 @@ class XDCRNewBaseTest(unittest.TestCase):
                     src_dcp_queue_drained = src_cluster.wait_for_dcp_queue_drain()
                     dest_dcp_queue_drained = dest_cluster.wait_for_dcp_queue_drain()
 
-                    src_cluster.wait_for_outbound_mutations()
-                    dest_cluster.wait_for_outbound_mutations()
+                    src_outbound_drained = src_cluster.wait_for_outbound_mutations()
+                    dest_outbound_drained = dest_cluster.wait_for_outbound_mutations()
                 except Exception as e:
                     # just log any exception thrown, do not fail test
                     self.log.error(e)
+                    if self._strict_verify:
+                        raise
+                if self._strict_verify:
+                    for what, drained in (("source DCP queue", src_dcp_queue_drained),
+                                          ("destination DCP queue", dest_dcp_queue_drained),
+                                          ("source outbound mutations", src_outbound_drained),
+                                          ("destination outbound mutations", dest_outbound_drained)):
+                        if not drained:
+                            self.fail("strict_verify: %s did not drain for %s" % (what, remote_cluster_ref))
                 if not skip_key_validation:
                     try:
                         if len(src_cluster.get_nodes()) > 1:
@@ -5608,6 +6131,8 @@ class XDCRNewBaseTest(unittest.TestCase):
                         dest_cluster.verify_data(max_verify=self._max_verify, skip=skip_verify_data)
                     except Exception as e:
                         self.log.error(e)
+                        if self._strict_verify:
+                            raise
                     finally:
                         rev_err_count = self.verify_rev_ids(remote_cluster_ref.get_replications(), skip=skip_verify_revid)
                         # we're done with the test, now report specific errors
@@ -6849,11 +7374,16 @@ class XDCRNewBaseTest(unittest.TestCase):
         except ModuleNotFoundError:
             from lib.sdk_client3 import SDKClient
         master = cluster.get_master_node()
+        target = getattr(cluster, "target", None)
+        on_capella = target is not None and target.is_capella
         return SDKClient(
             bucket=bucket_name,
-            hosts=[master.ip],
+            # Capella: the cluster's SRV name and CA file; on-prem: the master only, as before (the on-prem
+            # target's sdk_hosts() lists every node)
+            hosts=target.sdk_hosts() if on_capella else [master.ip],
             username=master.rest_username,
-            password=master.rest_password)
+            password=master.rest_password,
+            certpath=target.sdk_certpath() if target is not None else None)
 
     def sdk_get_raw(self, cluster, bucket, key, scope=None, collection=None):
         """Direct SDK get that BYPASSES sdk_client3.get()'s broken retry

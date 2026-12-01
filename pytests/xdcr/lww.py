@@ -3,7 +3,7 @@ import json
 
 from couchbase_helper.documentgenerator import BlobGenerator, DocumentGenerator
 from .xdcrnewbasetests import XDCRNewBaseTest, FloatingServers
-from .xdcrnewbasetests import NodeHelper
+from .xdcrnewbasetests import NodeHelper, CAPELLA_CLEANUP_CANDIDATES
 from membase.api.rest_client import RestConnection
 from testconstants import STANDARD_BUCKET_PORT
 from remote.remote_util import RemoteMachineShellConnection
@@ -20,7 +20,7 @@ except:
 # from couchbase.bucket import Bucket
 from couchbase_helper.cluster import Cluster
 from membase.helper.cluster_helper import ClusterOperationHelper
-from membase.api.exception import XDCRCheckpointException
+from membase.api.exception import XDCRCheckpointException, XDCRException
 from memcached.helper.data_helper import VBucketAwareMemcached
 from security.rbac_base import RbacBase
 from collection.collections_rest_client import CollectionsRest
@@ -50,10 +50,15 @@ class Lww(XDCRNewBaseTest):
         if not self.skip_ntp:
             self._disable_ntp()
 
+    @staticmethod
+    def _onprem(nodes):
+        """The nodes with a shell: Capella nodes are hosted on cloud and have none."""
+        return [node for node in nodes if not getattr(node, "hosted_on_cloud", False)]
+
     def _enable_ntp_and_sync(self, nodes=[], ntp_server="0.north-america.pool.ntp.org"):
         if not nodes:
             nodes = self._input.servers
-        for node in nodes:
+        for node in self._onprem(nodes):
             conn = RemoteMachineShellConnection(node)
             os = conn.extract_remote_info().distribution_version.lower()
             if os == "oel 8":
@@ -66,7 +71,7 @@ class Lww(XDCRNewBaseTest):
                 conn.execute_command("ntpdate -q " + ntp_server, debug=False)
 
     def _disable_ntp(self):
-        for node in self._input.servers:
+        for node in self._onprem(self._input.servers):
             conn = RemoteMachineShellConnection(node)
             os = conn.extract_remote_info().distribution_version.lower()
             if os == "oel 8":
@@ -112,7 +117,7 @@ class Lww(XDCRNewBaseTest):
         if not skip_src:
             src_rest = RestConnection(self.c1_cluster.get_master_node())
             if src_lww:
-                src_rest.create_bucket(bucket=bucket, ramQuotaMB=ramQuotaMB,
+                self._create_bucket_on(self.c1_cluster, bucket, ramQuotaMB=ramQuotaMB,
                                        replicaNumber=replicaNumber, proxyPort=proxyPort, bucketType=self.bucketType,
                                        replica_index=replica_index, flushEnabled=flushEnabled,
                                        evictionPolicy=self.evictionPolicy,
@@ -120,7 +125,7 @@ class Lww(XDCRNewBaseTest):
                 self.assertTrue(src_rest.is_lww_enabled(bucket), "LWW not enabled on source bucket")
                 self.log.info("LWW enabled on source bucket as expected")
             else:
-                src_rest.create_bucket(bucket=bucket, ramQuotaMB=ramQuotaMB,
+                self._create_bucket_on(self.c1_cluster, bucket, ramQuotaMB=ramQuotaMB,
                                        replicaNumber=replicaNumber, proxyPort=proxyPort, bucketType=self.bucketType,
                                        replica_index=replica_index, flushEnabled=flushEnabled,
                                        evictionPolicy=self.evictionPolicy)
@@ -134,7 +139,7 @@ class Lww(XDCRNewBaseTest):
         if not skip_dst:
             dst_rest = RestConnection(self.c2_cluster.get_master_node())
             if dst_lww:
-                dst_rest.create_bucket(bucket=bucket, ramQuotaMB=ramQuotaMB,
+                self._create_bucket_on(self.c2_cluster, bucket, ramQuotaMB=ramQuotaMB,
                                        replicaNumber=replicaNumber, proxyPort=proxyPort, bucketType=self.bucketType,
                                        replica_index=replica_index, flushEnabled=flushEnabled,
                                        evictionPolicy=self.evictionPolicy,
@@ -142,7 +147,7 @@ class Lww(XDCRNewBaseTest):
                 self.assertTrue(dst_rest.is_lww_enabled(bucket), "LWW not enabled on dest bucket")
                 self.log.info("LWW enabled on dest bucket as expected")
             else:
-                dst_rest.create_bucket(bucket=bucket, ramQuotaMB=ramQuotaMB,
+                self._create_bucket_on(self.c2_cluster, bucket, ramQuotaMB=ramQuotaMB,
                                        replicaNumber=replicaNumber, proxyPort=proxyPort, bucketType=self.bucketType,
                                        replica_index=replica_index, flushEnabled=flushEnabled,
                                        evictionPolicy=self.evictionPolicy)
@@ -153,6 +158,21 @@ class Lww(XDCRNewBaseTest):
                                        proxyPort=proxyPort, bucketType=self.bucketType,
                                        evictionPolicy=self.evictionPolicy)
             self._create_collections(bucket, self.c2_cluster.get_master_node())
+
+    def _create_bucket_on(self, cluster, bucket, **rest_kwargs):
+        """Create `bucket` through the cluster's run target; `rest_kwargs` are RestConnection.create_bucket's.
+
+        On-prem this is RestConnection(master).create_bucket(bucket=bucket, **rest_kwargs). Capella creates only
+        the names its cleanup removes, and asynchronously, so wait until the nodes serve the bucket before its
+        JSON is read.
+        """
+        target = cluster.target
+        if target.is_capella and bucket not in CAPELLA_CLEANUP_CANDIDATES:
+            raise XDCRException("refusing to create bucket %s on Capella: not one of the test bucket names the "
+                                "Capella cleanup removes (CAPELLA_CLEANUP_CANDIDATES)" % bucket)
+        target.create_bucket(bucket, **rest_kwargs)
+        if target.is_capella:
+            target.wait_bucket_ready(bucket)
 
     def _create_collections(self, bucket, node):
         if self._scope_num or self._collection_num:

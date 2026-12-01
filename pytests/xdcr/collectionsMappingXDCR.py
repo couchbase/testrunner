@@ -137,7 +137,9 @@ class XDCRCollectionsTests(XDCRNewBaseTest):
             setting_val_map = {"collectionsMigrationMode": "true",
                                "colMappingRules": '{' + lhs + ':' + rhs + '}',
                                }
-            self.src_rest.set_xdcr_params('default', 'default', setting_val_map)
+            # through the replication's settings verb: node REST settings/replications needs replication admin
+            self.src_cluster.get_replication_by_bucket_names("default", "default", required=True).set_xdcr_params(
+                setting_val_map)
         except Exception as e:
             self.fail(str(e))
         self.verify_results()

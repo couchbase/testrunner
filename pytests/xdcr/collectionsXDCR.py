@@ -36,6 +36,15 @@ class XDCRCollectionsTests(XDCRNewBaseTest):
             clusters.append(self.get_cb_cluster_by_name(cluster_name))
         return clusters
 
+    def _buckets_of(self, cluster):
+        """The buckets the scope and collection steps act on: every bucket node REST lists. A Capella cluster also
+        holds buckets this test does not own (the anchor bucket among them), so there only the test's own."""
+        buckets = RestConnection(cluster.get_master_node()).get_buckets()
+        if cluster.target.is_capella:
+            own = {bucket.name for bucket in cluster.get_buckets()}
+            buckets = [bucket for bucket in buckets if bucket.name in own]
+        return buckets
+
     def test_xdcr_with_collections(self):
         tasks = []
 
@@ -72,27 +81,27 @@ class XDCRCollectionsTests(XDCRNewBaseTest):
 
         if drop_default_scope:
             for cluster in self.get_cluster_objects_for_input(drop_default_scope):
-                for bucket in RestConnection(cluster.get_master_node()).get_buckets():
+                for bucket in self._buckets_of(cluster):
                     tasks.append(cluster.get_cluster().async_delete_scope(cluster.get_master_node(),
                                                                           bucket, self.DEFAULT_SCOPE))
 
         if drop_default_collection:
             for cluster in self.get_cluster_objects_for_input(drop_default_collection):
-                for bucket in RestConnection(cluster.get_master_node()).get_buckets():
+                for bucket in self._buckets_of(cluster):
                     tasks.append(cluster.get_cluster().async_delete_collection(cluster.get_master_node(),
                                                                                bucket, self.DEFAULT_SCOPE,
                                                                                self.DEFAULT_COLLECTION))
 
         if new_scope:
             for cluster in self.get_cluster_objects_for_input(new_scope):
-                for bucket in RestConnection(cluster.get_master_node()).get_buckets():
+                for bucket in self._buckets_of(cluster):
                     tasks.append(cluster.get_cluster().async_create_scope(cluster.get_master_node(),
                                                                           bucket, scope_name
                                                                           ))
 
         if new_collection:
             for cluster in self.get_cluster_objects_for_input(new_collection):
-                for bucket in RestConnection(cluster.get_master_node()).get_buckets():
+                for bucket in self._buckets_of(cluster):
                     tasks.append(cluster.get_cluster().async_create_collection(cluster.get_master_node(),
                                                                                bucket, self.DEFAULT_SCOPE,
                                                                                collection_name
@@ -100,7 +109,7 @@ class XDCRCollectionsTests(XDCRNewBaseTest):
 
         if new_scope_collection:
             for cluster in self.get_cluster_objects_for_input(new_scope_collection):
-                for bucket in RestConnection(cluster.get_master_node()).get_buckets():
+                for bucket in self._buckets_of(cluster):
                     tasks.append(cluster.get_cluster().async_create_scope_collection(cluster.get_master_node(),
                                                                                      bucket, scope_name,
                                                                                      collection_name
@@ -109,7 +118,7 @@ class XDCRCollectionsTests(XDCRNewBaseTest):
 
         if drop_recreate_scope:
             for cluster in self.get_cluster_objects_for_input(drop_recreate_scope):
-                for bucket in RestConnection(cluster.get_master_node()).get_buckets():
+                for bucket in self._buckets_of(cluster):
                     tasks.append(cluster.get_cluster().async_create_scope(cluster.get_master_node(),
                                                                           bucket, scope_name
                                                                           ))
@@ -122,7 +131,7 @@ class XDCRCollectionsTests(XDCRNewBaseTest):
 
         if drop_recreate_collection:
             for cluster in self.get_cluster_objects_for_input(drop_recreate_collection):
-                for bucket in RestConnection(cluster.get_master_node()).get_buckets():
+                for bucket in self._buckets_of(cluster):
                     tasks.append(cluster.get_cluster().async_create_scope_collection(cluster.get_master_node(),
                                                                                      bucket, scope_name,
                                                                                      collection_name
@@ -160,8 +169,8 @@ class XDCRCollectionsTests(XDCRNewBaseTest):
                 if skip_src_validation:
                     setting_val_map["collectionsSkipSrcValidation"] = "true"
                 try:
-                    RestConnection(cluster.get_master_node()).set_xdcr_params("default", "default",
-                                                                              setting_val_map)
+                    cluster.get_replication_by_bucket_names("default", "default", required=True).set_xdcr_params(
+                        setting_val_map)
                 except Exception as e:
                     if "namespace does not exist" in e._message and \
                             "nonexistent" in explicit_mapping_rules[explicit_map_index]:

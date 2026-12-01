@@ -3,7 +3,12 @@ from .xdcrnewbasetests import XDCRNewBaseTest, TOPOLOGY
 from remote.remote_util import RemoteMachineShellConnection, RestConnection
 from couchbase_helper.documentgenerator import BlobGenerator
 from couchbase_helper.cluster import Cluster
-import json, time
+from lib.membase.api.exception import XDCRException as _OpsXDCRException
+from membase.api.exception import XDCRException
+import time
+
+# the on-prem REST client raises membase.api's XDCRException, XdcrOps (Capella) lib.membase.api's
+_XDCR_ERRORS = (XDCRException, _OpsXDCRException)
 
 from pytests.xdcr.tenK_collection_helper import TenKCollectionHelper
 
@@ -35,36 +40,28 @@ class compression(XDCRNewBaseTest):
     def tearDown(self):
         super(compression, self).tearDown()
 
-    def _get_repl_setting(self, cluster, repl_id, param):
-        """One replication setting of `repl_id`, read over REST.
+    def _get_repl_setting(self, repl, param):
+        """One replication setting of `repl`, read through its source cluster.
 
         goxdcr leaves a setting out of the per-replication payload while it
         still matches the cluster-wide default, so an absent key means "take
         the global value", not "unset" - which matters here because the
         shipped default for compressionType is already Auto.
         """
-        rest = RestConnection(cluster.get_master_node())
-        api = rest.baseUrl + "settings/replications/" + \
-            str(repl_id).replace('/', '%2F')
-        status, content, _ = rest._http_request(api)
-        if not status:
-            self.fail("Could not read settings of replication {0} on {1}".format(
-                repl_id, cluster.get_name()))
-        settings = json.loads(content)
+        cluster = repl.get_src_cluster()
+        try:
+            settings = repl.get_xdcr_settings()
+        except _XDCR_ERRORS as e:
+            self.fail("Could not read settings of replication {0} on {1}: {2}".format(
+                repl.get_repl_id(), cluster.get_name(), e))
         if param in settings:
             return settings[param]
-        status, content, _ = rest._http_request(rest.baseUrl + "settings/replications")
-        if not status:
-            self.fail("Could not read the global replication settings on {0}".format(
-                cluster.get_name()))
-        return json.loads(content).get(param)
-
-    def _get_repl_id(self, cluster, bucket_name):
-        repl_id = None
-        for repl in cluster.get_remote_clusters()[0].get_replications():
-            if bucket_name in str(repl):
-                repl_id = repl.get_repl_id()
-        return repl_id
+        try:
+            global_settings = cluster.xdcr_ops.get_global_settings()
+        except _XDCR_ERRORS as e:
+            self.fail("Could not read the global replication settings on {0}: {1}".format(
+                cluster.get_name(), e))
+        return global_settings.get(param)
 
     def _wait_for_compression_restart(self, cluster, bucket_name):
         """Let a compressionType change take effect before anything is measured.
@@ -104,31 +101,27 @@ class compression(XDCRNewBaseTest):
         restart is waited out here so no caller has to remember to - see
         _wait_for_compression_restart. Tests whose subject *is* a rapid toggle
         pass wait_for_restart=False to keep their own timing.
+
+        Returns (output, error) as the curl this replaces did: on a rejected
+        POST output[0] carries the server's response, otherwise both are empty.
         """
-        repl_id = self._get_repl_id(cluster, bucket_name)
-        self.assertIsNotNone(repl_id, "No replication found for bucket " + bucket_name)
-        previous_type = self._get_repl_setting(cluster, repl_id, "compressionType")
-        shell = RemoteMachineShellConnection(cluster.get_master_node())
-        quoted_repl_id = str(repl_id).replace('/', '%2F')
-        base_url = "http://" + cluster.get_master_node().ip + ":8091/settings/replications/" + quoted_repl_id
-        command = "curl -s -w '\\n%{http_code}' -X POST -u Administrator:password " + base_url + \
-                  " -d compressionType=" + str(compression_type)
-        output, error = shell.execute_command(command)
-        shell.log_command_output(output, error)
-        shell.disconnect()
-        # The last line is the status code appended by -w, the rest is the body.
-        http_code = output.pop() if output else ""
-        if expect_success:
-            self.assertEqual("200", http_code,
-                             "Failed to set compressionType={0} on replication {1}: "
-                             "HTTP {2}, response {3}".format(compression_type, quoted_repl_id,
-                                                             http_code, output))
-            if str(previous_type) != str(compression_type):
-                self.log.info("compressionType on {0}/{1} changed {2} -> {3}".format(
-                    cluster.get_name(), bucket_name, previous_type, compression_type))
-                if wait_for_restart:
-                    self._wait_for_compression_restart(cluster, bucket_name)
-        return output, error
+        repl = cluster.get_replication_by_bucket_names(bucket_name, bucket_name)
+        self.assertIsNotNone(repl, "No replication found for bucket " + bucket_name)
+        previous_type = self._get_repl_setting(repl, "compressionType")
+        # the per-replication settings POST, as the INI's admin; the value is not lower-cased
+        try:
+            repl.set_xdcr_params({"compressionType": compression_type})
+        except _XDCR_ERRORS as e:
+            if expect_success:
+                self.fail("Failed to set compressionType={0} on replication {1}: {2}".format(
+                    compression_type, repl.get_repl_id(), e))
+            return [str(e)], []
+        if expect_success and str(previous_type) != str(compression_type):
+            self.log.info("compressionType on {0}/{1} changed {2} -> {3}".format(
+                cluster.get_name(), bucket_name, previous_type, compression_type))
+            if wait_for_restart:
+                self._wait_for_compression_restart(cluster, bucket_name)
+        return [], []
 
     def _replication_bytes(self, cluster, src_bucket, dest_bucket=None):
         """(bytes on the wire, bytes those mutations weighed uncompressed) for
@@ -231,15 +224,15 @@ class compression(XDCRNewBaseTest):
           ns_server expects milliseconds, so the intended "only bytes since the
           test started" filter silently never applied.
         """
-        compr_repl_id = self._get_repl_id(cluster, compr_bucket_name)
-        self.assertIsNotNone(compr_repl_id,
+        compr_repl = cluster.get_replication_by_bucket_names(compr_bucket_name, compr_bucket_name)
+        self.assertIsNotNone(compr_repl,
                              "No replication found for bucket " + compr_bucket_name)
         ratio = self._verify_compression_ratio(cluster, compr_bucket_name,
-                                               compr_repl_id, compression_type)
+                                               compr_repl, compression_type)
         if not uncompr_bucket_name:
             return
-        uncompr_repl_id = self._get_repl_id(cluster, uncompr_bucket_name)
-        self.assertIsNotNone(uncompr_repl_id,
+        uncompr_repl = cluster.get_replication_by_bucket_names(uncompr_bucket_name, uncompr_bucket_name)
+        self.assertIsNotNone(uncompr_repl,
                              "No replication found for bucket " + uncompr_bucket_name)
         # The control replication establishes how much of the ratio above XDCR
         # is *not* responsible for. Its own ratio cannot be asserted - see
@@ -247,7 +240,7 @@ class compression(XDCRNewBaseTest):
         # already-compressed payload from XDCR having done the work, so say so
         # in the log rather than leaving a 1.2x "compression worked" unexplained.
         control_ratio = self._verify_compression_ratio(
-            cluster, uncompr_bucket_name, uncompr_repl_id, "None")
+            cluster, uncompr_bucket_name, uncompr_repl, "None")
         if control_ratio > 1.05:
             self.log.warning(
                 "{0}: the loader compressed client-side (the compression-off "
@@ -263,8 +256,8 @@ class compression(XDCRNewBaseTest):
                 "{2:.2f}x on {3} is XDCR's own compression".format(
                     cluster.get_name(), control_ratio, ratio, compr_bucket_name))
 
-    def _verify_compression_ratio(self, cluster, bucket_name, repl_id, compression_type):
-        """Read back compressionType on `repl_id`, check its byte counters, and
+    def _verify_compression_ratio(self, cluster, bucket_name, repl, compression_type):
+        """Read back compressionType on `repl`, check its byte counters, and
         return the ratio of pre-compression bytes to bytes on the wire.
 
         For compressionType=None the two counters are asserted equal only when
@@ -280,7 +273,8 @@ class compression(XDCRNewBaseTest):
         holds end to end on the BlobGenerator suites and is kept there; it is
         skipped only under java_sdk_client=True, where it is not an invariant.
         """
-        actual_type = self._get_repl_setting(cluster, repl_id, "compressionType")
+        repl_id = repl.get_repl_id()
+        actual_type = self._get_repl_setting(repl, "compressionType")
         self.assertEqual(compression_type, actual_type,
                          "Compression Type for replication {0} is {1}, expected {2}".format(
                              repl_id, actual_type, compression_type))
