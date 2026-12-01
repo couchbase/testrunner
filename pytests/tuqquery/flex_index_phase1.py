@@ -7,6 +7,7 @@ import json
 import threading
 from pytests.fts.fts_base import CouchbaseCluster
 from membase.api.exception import CBQError
+from membase.api.rest_client import RestConnection
 
 class FlexIndexTests(QueryTests):
 
@@ -506,6 +507,26 @@ class FlexIndexTests(QueryTests):
     def test_flex_with_napa_dataset(self):
 
         self._load_napa_dataset(end=self.num_items)
+
+        # FTS caps the leaf term searchers one search may build (bleveMaxTerms, default
+        # 1024). Query 9 below expands its LIKE prefixes, ANY..SATISFIES LIKE over the
+        # devices array, first_name range and numeric/date ranges into ~4750 term
+        # searchers on this dataset, so at the default the flex query fails with
+        # TooManyTermSearchers instead of returning rows. The test is about flex vs GSI
+        # results, not the cap, so raise it on every FTS node and restore it afterwards.
+        fts_nodes = self.get_nodes_from_services_map(service_type="fts", get_all_nodes=True) or []
+        for fts_node in fts_nodes:
+            RestConnection(fts_node).set_node_setting("bleveMaxTerms", 10000)
+        try:
+            self._run_flex_with_napa_dataset()
+        finally:
+            for fts_node in fts_nodes:
+                try:
+                    RestConnection(fts_node).set_node_setting("bleveMaxTerms", 1024)
+                except Exception as e:
+                    self.log.warning("Cannot restore bleveMaxTerms on {0}: {1}".format(fts_node.ip, e))
+
+    def _run_flex_with_napa_dataset(self):
 
         self.fts_index = self.create_fts_index(
             name="default_index", source_name=self.bucket_name, doc_count=self.num_items)

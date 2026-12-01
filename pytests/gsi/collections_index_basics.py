@@ -45,7 +45,8 @@ class CollectionsIndexBasics(BaseSecondaryIndexingTests):
             self.input.param("multiple_ca", False) or \
             self.input.param("ntonencrypt", "disable") == "enable"
         self.rqg = RandomQueryGenerator(self.username, self.password, debug=self.rqg_debug_logs,
-                                        skip_rqg=self.skip_rqg)
+                                        skip_rqg=self.skip_rqg,
+                                        host_network=self.input.param("enable_ipv6", False))
         if not self.capella_run and 'community' not in self.cb_version:
             self._create_server_groups()
             self.cb_version = float(self.cb_version.split('-')[0][0:3])

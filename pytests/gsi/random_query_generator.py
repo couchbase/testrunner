@@ -13,7 +13,7 @@ logging.basicConfig(level=logging.DEBUG, format='%(asctime)s - %(levelname)s - %
 
 
 class RandomQueryGenerator(BaseTestCase):
-    def __init__(self, username, password, debug=False, skip_rqg=False):
+    def __init__(self, username, password, debug=False, skip_rqg=False, host_network=False):
 
         self.username = username
         self.password = password
@@ -23,6 +23,10 @@ class RandomQueryGenerator(BaseTestCase):
         # encryption/TLS the non-TLS ports are closed and the Go SDK inside the
         # container loops until 'unambiguous timeout', so skip the tool altogether.
         self.skip_rqg = skip_rqg
+        # Docker's default bridge network has no IPv6, so on an IPv6 cluster the Go SDK
+        # inside the container cannot reach the IPv6-only node hostnames and fails with
+        # 'unambiguous timeout'. Share the slave's network stack in that case instead.
+        self.network_mode = "host" if host_network else None
         if self.skip_rqg:
             logging.info("Strict TLS/n2n encryption is enabled: skipping random_query_generator setup")
             self.docker_client = None
@@ -82,7 +86,8 @@ class RandomQueryGenerator(BaseTestCase):
         #Runinng the docker run command
         try:
             logging.info(f"Running docker container {self.docker_image}")
-            docker_output = self.docker_client.containers.run(self.docker_image, docker_run_params)
+            docker_output = self.docker_client.containers.run(self.docker_image, docker_run_params,
+                                                              network_mode=self.network_mode)
             try:
                 split_output = str(docker_output).split("\\n")
                 logging.info(split_output[-5])
