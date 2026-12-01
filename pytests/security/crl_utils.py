@@ -1,6 +1,8 @@
 import datetime
 import ipaddress
 import json
+import socket
+import ssl
 
 import requests
 from cryptography import x509
@@ -341,6 +343,66 @@ class CRLUtils:
         )
         resp.raise_for_status()
         return resp.json()
+
+    @staticmethod
+    def tls_client_context(client_cert_path, client_key_path, tls_version):
+        """SSLContext for mTLS pinned to one TLS version (ssl.TLSVersion.TLSv1_2 /
+        TLSv1_3). Server cert is not verified, as in perform_mtls_handshake(). Reuse the
+        same context to resume a session it produced."""
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        ctx.minimum_version = tls_version
+        ctx.maximum_version = tls_version
+        ctx.load_cert_chain(client_cert_path, client_key_path)
+        return ctx
+
+    @staticmethod
+    def https_request_on_session(host, port, ssl_ctx, path, body="", method="POST",
+                                 content_type="application/x-www-form-urlencoded",
+                                 session=None, timeout=15):
+        """
+        One HTTPS request over a raw TLS socket, optionally resuming `session`
+        (TLS 1.2 session ticket / TLS 1.3 PSK). requests/urllib3 always do a full
+        handshake, so they cannot test revocation on resumed sessions (MB-75748).
+
+        Returns (http_status_or_None, session_reused, session_to_resume_later, error_str).
+        http_status is None when the handshake or the request was rejected.
+        """
+        request = (f"{method} {path} HTTP/1.1\r\n"
+                   f"Host: {host}:{port}\r\n"
+                   f"Content-Type: {content_type}\r\n"
+                   f"Content-Length: {len(body)}\r\n"
+                   f"Connection: close\r\n\r\n{body}").encode()
+        raw = socket.create_connection((host, port), timeout=timeout)
+        tls = None
+        reused = False
+        try:
+            tls = ssl_ctx.wrap_socket(raw, server_hostname=host, session=session)
+            reused = tls.session_reused
+            tls.sendall(request)
+            response = b""
+            while True:
+                chunk = tls.recv(65536)
+                if not chunk:
+                    break
+                response += chunk
+            # TLS 1.3 tickets arrive after the handshake: read the response before saving
+            new_session = tls.session
+            try:
+                # Clean close_notify: OpenSSL marks a session not resumable after an unclean close
+                tls = tls.unwrap()
+            except (ssl.SSLError, OSError):
+                pass
+            status_line = response.split(b"\r\n", 1)[0].decode(errors="replace")
+            parts = status_line.split()
+            if len(parts) < 2 or not parts[1].isdigit():
+                return None, reused, new_session, f"no HTTP response: {status_line!r}"
+            return int(parts[1]), reused, new_session, ""
+        except (ssl.SSLError, OSError) as e:
+            return None, reused, None, str(e)
+        finally:
+            (tls or raw).close()
 
     # ── Assert helpers ───────────────────────────────────────────────────────
 

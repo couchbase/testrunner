@@ -738,6 +738,72 @@ class QueryCRLTests(QueryTests, CRLBase):
         # Restore revoked CRL for tearDown consistency
         self._upload_revoked_crl([self.client_a_serial], crl_number=61)
 
+    def _query_on_tls_session(self, ssl_ctx, session=None):
+        """SELECT 1 on /query/service over a raw TLS socket, optionally resuming session."""
+        body = urllib.parse.urlencode({"statement": "SELECT 1"})
+        return self.crl_utils.https_request_on_session(
+            self.master.ip, self.n1ql_ssl_port, ssl_ctx, "/query/service",
+            body=body, session=session)
+
+    def test_crl_revoked_cert_rejected_on_resumed_session(self):
+        """MB-75748: a client cert revoked after its TLS session was cached must not get in
+        by resuming that session (TLS 1.2 session ticket / TLS 1.3 PSK). Before the fix the
+        query listener checked the CRL only in VerifyPeerCertificate, which Go skips on
+        resumption, so the revoked cert kept full access. Client B is the control: its
+        session must resume, otherwise the test cannot tell anything."""
+        versions = {"TLS1.2": ssl_module.TLSVersion.TLSv1_2,
+                    "TLS1.3": ssl_module.TLSVersion.TLSv1_3}
+
+        # Enforce CRL with nothing revoked yet, so both certs pass a full handshake
+        self._upload_empty_crl(crl_number=80)
+        self._reload_crl_all_nodes()
+        self._set_policy(client_auth=self.REQUIRE)
+        self._assert_tls_succeeds(self.client_a_cert_path, self.client_a_key_path)
+        self._assert_tls_succeeds(self.client_b_cert_path, self.client_b_key_path)
+
+        # Cache a session per cert and TLS version
+        sessions = {}
+        for name, version in versions.items():
+            for who, cert, key in (("revoked", self.client_a_cert_path, self.client_a_key_path),
+                                   ("control", self.client_b_cert_path, self.client_b_key_path)):
+                ctx = self.crl_utils.tls_client_context(cert, key, version)
+                code, _, session, err = self._query_on_tls_session(ctx)
+                self.assertEqual(code, 200, f"{name} {who}: initial query failed: {err}")
+                self.assertIsNotNone(session, f"{name} {who}: no TLS session to cache")
+                sessions[(name, who)] = (ctx, session)
+                self.log.info(f"{name} {who}: session cached")
+
+        # Revoke client A and wait until a fresh full handshake with it is rejected
+        self._upload_revoked_crl([self.client_a_serial], crl_number=81)
+        self._reload_crl_all_nodes()
+        deadline = time.time() + 60
+        while time.time() < deadline:
+            code, _ = self._query_with_cert(self.client_a_cert_path, self.client_a_key_path)
+            if code is None:
+                break
+            time.sleep(3)
+        self._assert_tls_rejected(self.client_a_cert_path, self.client_a_key_path)
+        self._assert_tls_succeeds(self.client_b_cert_path, self.client_b_key_path)
+
+        # Resume the cached sessions
+        bypassed = []
+        for name in versions:
+            ctx, session = sessions[(name, "control")]
+            code, reused, _, err = self._query_on_tls_session(ctx, session=session)
+            self.log.info(f"{name} control: resumed={reused} http={code} {err}")
+            self.assertTrue(reused,
+                            f"{name}: control session did not resume, so resumption is not "
+                            f"happening and the revoked-cert check below would prove nothing")
+            self.assertEqual(code, 200, f"{name}: control (not revoked) must still be accepted: {err}")
+
+            ctx, session = sessions[(name, "revoked")]
+            code, reused, _, err = self._query_on_tls_session(ctx, session=session)
+            self.log.info(f"{name} revoked: resumed={reused} http={code} {err}")
+            if code == 200:
+                bypassed.append(f"{name} (resumed={reused})")
+        self.assertEqual(bypassed, [],
+                         f"MB-75748: revoked client cert accepted on resumed session: {bypassed}")
+
     def test_crl_node_to_node_requires_restart(self):
         """Section 2: nodeToNode CRL mode change is NOT picked up on existing pooled
         Query->Data connections until Query service is restarted.
