@@ -5317,6 +5317,47 @@ class RestConnection(object):
         result = json.loads(content)
         return result
 
+    @staticmethod
+    def _active_requests_parse(content):
+        # A non-2xx reply (e.g. 404 for another user's request) may not be JSON
+        if not content:
+            return None
+        try:
+            return json.loads(content)
+        except ValueError:
+            return None
+
+    def _active_requests_url(self, server, request_id=None, impersonate=None):
+        n1ql_port = CbServer.n1ql_port
+        protocol = "http"
+        if CbServer.use_https:
+            n1ql_port = str(CbServer.ssl_port_map.get(str(n1ql_port), str(n1ql_port)))
+            protocol = "https"
+        api = "%s://%s:%s/admin/active_requests" % (protocol, server.ip, n1ql_port)
+        if request_id:
+            api += "/%s" % request_id
+        if impersonate:
+            api += "?impersonate=%s" % impersonate
+        return api
+
+    def get_active_requests(self, server, username=None, password=None, impersonate=None):
+        api = self._active_requests_url(server, impersonate=impersonate)
+        headers = self._create_headers_with_auth(username or self.username, password or self.password)
+        status, content, header = self._http_request(api, "GET", headers=headers)
+        return status, self._active_requests_parse(content), header
+
+    def get_active_request(self, server, request_id, username=None, password=None, impersonate=None):
+        api = self._active_requests_url(server, request_id=request_id, impersonate=impersonate)
+        headers = self._create_headers_with_auth(username or self.username, password or self.password)
+        status, content, header = self._http_request(api, "GET", headers=headers)
+        return status, self._active_requests_parse(content), header
+
+    def delete_active_request(self, server, request_id, username=None, password=None, impersonate=None):
+        api = self._active_requests_url(server, request_id=request_id, impersonate=impersonate)
+        headers = self._create_headers_with_auth(username or self.username, password or self.password)
+        status, content, header = self._http_request(api, "DELETE", headers=headers)
+        return status, self._active_requests_parse(content), header
+
     def set_completed_stream_size(self, server, size):
         n1ql_port = CbServer.n1ql_port
         protocol = "http"
