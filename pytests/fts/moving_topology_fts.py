@@ -708,6 +708,10 @@ class MovingTopFTS(FTSBaseTest):
             self.fail(err)
 
     def swap_rebalance_during_index_building(self):
+        # The windows sanity job passes default_bucket=False globally; without
+        # a bucket nothing is loaded or indexed, the FTS plan stays empty and
+        # validate_partition_distribution dies on planPIndexes=None.
+        self.ensure_default_bucket()
         self.load_data()
         self.create_fts_indexes_all_buckets()
         self.sleep(10)

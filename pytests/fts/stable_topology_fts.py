@@ -4784,7 +4784,7 @@ class StableTopFTS(FTSBaseTest):
             self.fail("Unknown sort_type: {}".format(sort_type))
 
     def test_deep_pagination_search_after_nontextual(self):
-        bucket = self._cb_cluster.get_bucket_by_name('default')
+        bucket = self.ensure_default_bucket()
         self.load_employee_dataset(self._num_items)
         index = self._create_deep_pagination_nontextual_index(bucket)
         self.wait_for_indexing_complete(self._num_items)
@@ -4862,7 +4862,7 @@ class StableTopFTS(FTSBaseTest):
                         i, search_before_results_ids[i], all_results_ids[expected_idx]))
 
     def test_deep_pagination_full_walk_nontextual(self):
-        bucket = self._cb_cluster.get_bucket_by_name('default')
+        bucket = self.ensure_default_bucket()
         self.load_employee_dataset(self._num_items)
         index = self._create_deep_pagination_nontextual_index(bucket)
         self.wait_for_indexing_complete(self._num_items)

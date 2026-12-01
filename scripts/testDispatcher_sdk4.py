@@ -31,6 +31,7 @@ from lib.table_view import TableView
 # need a timeout param
 
 POLL_INTERVAL = 60
+MAX_DISPATCH_FAILURES = 3
 
 TEST_SUITE_DB = '172.23.217.21'
 TEST_SUITE_DB_USER_NAME = 'Administrator'
@@ -254,8 +255,15 @@ def get_servers_cloud(options, descriptor, how_many, is_addl_pool, os_version,
         """Azure provisioning via SSH keypair."""
         ssh_public_key_path = OS.environ.get("AZURE_SSH_PUBLIC_KEY")
         ssh_private_key_path = OS.environ.get("AZURE_SSH_PRIVATE_KEY")
+        # Azure VMs are addressed by name (<descriptor>-0, -1, ...), so the
+        # additional pool must not reuse the main pool's names: otherwise
+        # create_or_update targets the main pool's <descriptor>-0 and, with
+        # a different image (elastic-fts is centos7, the job is azurelinux),
+        # Azure refuses it with CannotUpdatePlan. az_terminate matches VMs by
+        # descriptor prefix, so these are still released with the job.
+        az_name = descriptor + "-addl" if is_addl_pool else descriptor
         return cloud_provision.az_get_servers(
-            descriptor, how_many, os_version, type, ssh_public_key_path,
+            az_name, how_many, os_version, type, ssh_public_key_path,
             ssh_private_key_path)
     elif options.serverType == SERVERLESS_ONCLOUD:
         return [], []
@@ -1035,7 +1043,11 @@ def main():
             launchString, curr_job_info)
 
     active_jobs = testsToLaunch
+    # Consecutive dispatch exceptions per job. A job whose provisioning keeps
+    # failing (e.g. a broken addl-pool image) would otherwise be retried forever.
+    dispatch_failures = dict()
     while len(active_jobs) > 0 or len(retry_jobs) > 0:
+        curr_job = None
         try:
             # Flip retry_jobs to active_jobs if active is empty
             if len(active_jobs) == 0:
@@ -1495,6 +1507,14 @@ def main():
                     release_servers(options, descriptor)
                 except Exception:
                     pass
+            if curr_job is not None and curr_job in active_jobs:
+                job_key = f"{curr_job['component']}-{curr_job['subcomponent']}"
+                dispatch_failures[job_key] = dispatch_failures.get(job_key, 0) + 1
+                if dispatch_failures[job_key] >= MAX_DISPATCH_FAILURES:
+                    log.error(f"Dropping job {job_key} after "
+                              f"{dispatch_failures[job_key]} failed dispatch "
+                              f"attempts")
+                    active_jobs.remove(curr_job)
             sleep_function(POLL_INTERVAL, 'Exception in main loop')
     # end of while
 

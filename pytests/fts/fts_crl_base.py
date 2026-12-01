@@ -1487,7 +1487,8 @@ class FTSCRLBase(FTSBaseTest):
         collection_index, index_type, index_scope, index_collections = \
             self.define_index_parameters_collection_related()
         index = self.create_index(
-            bucket=self._cb_cluster.get_bucket_by_name(bucket_name),
+            bucket=(self.ensure_default_bucket() if bucket_name == "default"
+                    else self._cb_cluster.get_bucket_by_name(bucket_name)),
             index_name=index_name,
             collection_index=collection_index, _type=index_type,
             scope=index_scope, collections=index_collections)

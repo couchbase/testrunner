@@ -11,6 +11,7 @@ from google.cloud.compute_v1 import ImagesClient, InstancesClient, ZoneOperation
 from google.cloud.compute_v1.types.compute import AccessConfig, AttachedDisk, AttachedDiskInitializeParams, BulkInsertInstanceRequest, BulkInsertInstanceResource, DeleteInstanceRequest, GetFromFamilyImageRequest, InstanceProperties, ListInstancesRequest, NetworkInterface, Operation
 from google.cloud.dns import Client as DnsClient
 import dns.resolver
+import socket
 import time
 import io
 import logging
@@ -33,8 +34,11 @@ logging.getLogger('azure').setLevel(logging.WARNING)
 
 
 def accept_all_traffic(host, username="root", password="couchbase"):
-    commands = ["iptables -I INPUT -j ACCEPT",
-                "iptables-save > /etc/sysconfig/iptables"]
+    # The Debian 12 image (Azure elastic-fts) ships neither iptables nor
+    # /etc/sysconfig and has no host firewall to open, so skip both there.
+    commands = ["! command -v iptables >/dev/null 2>&1 || iptables -I INPUT -j ACCEPT",
+                "[ ! -d /etc/sysconfig ] || ! command -v iptables-save >/dev/null 2>&1 "
+                "|| iptables-save > /etc/sysconfig/iptables"]
     ssh = paramiko.SSHClient()
     ssh.set_missing_host_key_policy(paramiko.AutoAddPolicy())
     ssh.connect(host,
@@ -103,24 +107,30 @@ def configure_centos7_vault_repos(ssh):
         log.info("Detected CentOS 7, configuring vault repositories")
         vault_commands = [
             "mv /etc/yum.repos.d/CentOS-Base.repo /etc/yum.repos.d/CentOS-Base.repo.bak 2>/dev/null || true",
+            # Marketplace CentOS 7 images also ship third-party repos (e.g.
+            # TuxCare ELS on repo.ntegral.com) that now 301 and make
+            # `yum makecache` fail. Park them so only the vault repos are used.
+            "mkdir -p /etc/yum.repos.d/disabled && "
+            "find /etc/yum.repos.d -maxdepth 1 -name '*.repo' "
+            "-exec mv {} /etc/yum.repos.d/disabled/ \\;",
             """cat > /etc/yum.repos.d/CentOS-Base.repo <<'EOF'
 [base]
 name=CentOS-7.9 - Base
-baseurl=http://vault.centos.org/7.9.2009/os/$basearch/
+baseurl=https://vault.centos.org/7.9.2009/os/$basearch/
 gpgcheck=1
 enabled=1
 gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-CentOS-7
 
 [updates]
 name=CentOS-7.9 - Updates
-baseurl=http://vault.centos.org/7.9.2009/updates/$basearch/
+baseurl=https://vault.centos.org/7.9.2009/updates/$basearch/
 gpgcheck=1
 enabled=1
 gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-CentOS-7
 
 [extras]
 name=CentOS-7.9 - Extras
-baseurl=http://vault.centos.org/7.9.2009/extras/$basearch/
+baseurl=https://vault.centos.org/7.9.2009/extras/$basearch/
 gpgcheck=1
 enabled=1
 gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-CentOS-7
@@ -418,131 +428,106 @@ def create_non_root_user(host, username="root", password="couchbase"):
         ssh.exec_command("sudo shutdown")
         time.sleep(10)
 
+# The FTS tests (es_base / custom_map_generator) speak the Elasticsearch 8.x API
+# since the 8.17 testware upgrade (typeless "mappings", "text" fields). The Azure
+# elastic-fts VM used to be CentOS 7 with ES 1.7.3, which rejects those mappings
+# with "ClassCastException[java.lang.Boolean cannot be cast to java.util.Map]".
+# It is now Debian 12 (see az_get_servers), and ES is installed with the same
+# code that installs the on-prem Debian elastic-fts pool: scripts/elastic_install.py.
+
+# A fresh Debian cloud VM runs cloud-init and apt-daily/unattended-upgrades on
+# first boot, and dpkg -i fails while they hold the dpkg lock.
+WAIT_FOR_FIRST_BOOT_APT = r"""
+cloud-init status --wait >/dev/null 2>&1 || true
+systemctl stop apt-daily.timer apt-daily-upgrade.timer >/dev/null 2>&1 || true
+systemctl stop apt-daily.service apt-daily-upgrade.service unattended-upgrades.service >/dev/null 2>&1 || true
+free=0
+for i in $(seq 1 60); do
+    pgrep -x 'apt|apt-get|dpkg|unattended-upgr' >/dev/null 2>&1 || { free=1; break; }
+    sleep 5
+done
+if [ "$free" != 1 ]; then
+    echo "dpkg still busy after 300s"
+    pgrep -a -x 'apt|apt-get|dpkg|unattended-upgr'
+    exit 1
+fi
+echo "dpkg is free"
+# elastic_install downloads the deb with wget, which the cloud image may lack
+if ! command -v wget >/dev/null 2>&1; then
+    DEBIAN_FRONTEND=noninteractive apt-get update -y >/dev/null 2>&1
+    DEBIAN_FRONTEND=noninteractive apt-get install -y wget </dev/null >/dev/null 2>&1 || { echo "could not install wget"; exit 1; }
+    echo "installed wget"
+fi
+"""
+
+
 def install_elastic_search(host, username="root", password="couchbase"):
+    sys.path.insert(0, OS.path.dirname(OS.path.abspath(__file__)))
+    import elastic_install as es8
+
     ssh = paramiko.SSHClient()
     ssh.set_missing_host_key_policy(paramiko.AutoAddPolicy())
-    ssh.connect(host,
-                username=username,
-                password=password)
+    ssh.connect(host, username=username, password=password)
+    try:
+        stdin, stdout, stderr = ssh.exec_command(WAIT_FOR_FIRST_BOOT_APT,
+                                                 timeout=420)
+        stdin.close()
+        out = stdout.read().decode(errors="replace").strip()
+        if stdout.channel.recv_exit_status() != 0:
+            raise Exception(f"Failed to install Elasticsearch on {host}: {out}")
+        log.info(f"[{host}] {out}")
+    finally:
+        ssh.close()
 
-    # Configure CentOS 7 vault repos if needed
-    commands = configure_centos7_vault_repos(ssh)
+    args = es8.parse_args(["--ips", host, "--username", username,
+                           "--password", password, "--no-prompt",
+                           "--retries", "3"])
+    _, ok, summary, log_path = es8.install_on_host(host, args)
+    if not ok:
+        try:
+            with open(log_path) as f:
+                log.error(f"[{host}] elastic_install transcript (tail):\n"
+                          + "".join(f.readlines()[-80:]))
+        except OSError:
+            pass
+        raise Exception(f"Failed to install Elasticsearch on {host}: {summary}")
+    log.info(f"[{host}] Elasticsearch: {summary}")
 
-    # Enhanced installation commands with better error handling
-    commands.extend([
-        "yum install -y wget",
-        "yum install -y java-1.8.0-openjdk java-1.8.0-openjdk-devel",
-        "cd /tmp && wget -O elasticsearch-1.7.3.tar.gz https://download.elastic.co/elasticsearch/elasticsearch/elasticsearch-1.7.3.tar.gz",
-        "cd /tmp && tar -zxvf elasticsearch-1.7.3.tar.gz",
-        "rm -rf /usr/share/elasticsearch && mv /tmp/elasticsearch-1.7.3 /usr/share/elasticsearch",
-        "chown -R root:root /usr/share/elasticsearch",
-        "chmod +x /usr/share/elasticsearch/bin/elasticsearch"
-    ])
-
-    log.info(f"Installing Elasticsearch on {host}")
-    for command in commands:
-        log.info(f"Executing: {command}")
-        stdin, stdout, stderr = ssh.exec_command(command)
-        exit_status = stdout.channel.recv_exit_status()
-        if exit_status != 0:
-            output = stdout.read().decode().strip()
-            error = stderr.read().decode().strip()
-            log.error(f"Command failed with exit status {exit_status}")
-            log.error(f"Output: {output}")
-            log.error(f"Error: {error}")
-            ssh.close()
-            raise Exception(f"Failed to install Elasticsearch on {host}: {command}")
-
-    # Start Elasticsearch with proper environment
-    log.info(f"Starting Elasticsearch on {host}")
-    start_command = """
-    export JAVA_HOME=$(readlink -f /usr/bin/java | sed "s:bin/java::")
-    export ES_HEAP_SIZE=512m
-    cd /usr/share/elasticsearch
-    ./bin/elasticsearch -d
-    sleep 5
-    """
-    stdin, stdout, stderr = ssh.exec_command(start_command)
-    exit_status = stdout.channel.recv_exit_status()
-    if exit_status != 0:
-        output = stdout.read().decode().strip()
-        error = stderr.read().decode().strip()
-        log.error(f"Failed to start Elasticsearch: {output}, {error}")
-    else:
-        log.info(f"Elasticsearch started successfully on {host}")
-
-    ssh.close()
 
 def restart_elastic_search(ips, username="root", password="couchbase"):
+    """Make sure the systemd-managed ES 8 on each elastic-fts host is up.
+
+    The old version ran `pgrep -f elasticsearch || echo not_running`, which
+    always matched its own shell (whose command line contains the pattern), so
+    it never started anything, and its fallback started ES 1.x by hand as root,
+    which ES 8 refuses.
+    """
     for ip in ips:
         ssh = paramiko.SSHClient()
         ssh.set_missing_host_key_policy(paramiko.AutoAddPolicy())
         ssh.connect(ip,
                     username=username,
                     password=password)
-
-        # Check if Elasticsearch is already running
-        check_command = "pgrep -f elasticsearch || echo 'not_running'"
-        stdin, stdout, stderr = ssh.exec_command(check_command)
-        output = stdout.read().decode().strip()
-
-        if "not_running" in output:
-            log.info(f"Starting Elasticsearch on {ip}")
-
-            # Kill any zombie processes first
-            ssh.exec_command("pkill -f elasticsearch 2>/dev/null || true")
-            time.sleep(2)
-
-            # Create a script to start Elasticsearch with proper environment
-            start_script = """#!/bin/bash
-cd /usr/share/elasticsearch
-export JAVA_HOME=$(readlink -f /usr/bin/java | sed "s:bin/java::")
-export ES_HEAP_SIZE=512m
-./bin/elasticsearch -d
-sleep 5
-if pgrep -f elasticsearch > /dev/null; then
-    echo "Elasticsearch started successfully"
-    exit 0
-else
-    echo "Failed to start Elasticsearch"
-    exit 1
-fi
-"""
-            # Write the script to the server
-            ssh.exec_command("cat > /tmp/start_es.sh << 'EOF'\n" + start_script + "\nEOF")
-            ssh.exec_command("chmod +x /tmp/start_es.sh")
-
-            # Execute the script
-            stdin, stdout, stderr = ssh.exec_command("/tmp/start_es.sh")
-            exit_status = stdout.channel.recv_exit_status()
-            output = stdout.read().decode().strip()
-            error_output = stderr.read().decode().strip()
-
-            log.info(f"Elasticsearch start output: {output}")
-            if error_output:
-                log.warning(f"Elasticsearch start errors: {error_output}")
-
-            if exit_status != 0:
-                log.error(f"Failed to start Elasticsearch on {ip}. Exit status: {exit_status}")
-                log.error(f"Output: {output}")
-                log.error(f"Error: {error_output}")
-
-                # Try alternative approach - check if Java is available and try direct start
-                stdin, stdout, stderr = ssh.exec_command("java -version 2>&1")
-                java_version = stdout.read().decode().strip()
-                log.info(f"Java version: {java_version}")
-
-                # Check if elasticsearch directory exists
-                stdin, stdout, stderr = ssh.exec_command("ls -la /usr/share/elasticsearch/bin/")
-                es_dir = stdout.read().decode().strip()
-                log.info(f"Elasticsearch directory: {es_dir}")
-
-                ssh.close()
-                raise Exception(f"Unable to start Elasticsearch on {ip}")
-        else:
-            log.info(f"Elasticsearch is already running on {ip} (PID: {output})")
-
-        ssh.close()
+        try:
+            stdin, stdout, stderr = ssh.exec_command(
+                "systemctl is-active elasticsearch")
+            state = stdout.read().decode().strip()
+            if state == "active":
+                log.info(f"Elasticsearch is already running on {ip}")
+                continue
+            log.info(f"Elasticsearch is '{state}' on {ip}, starting it")
+            sys.path.insert(0, OS.path.dirname(OS.path.abspath(__file__)))
+            import elastic_install as es8
+            stdin, stdout, stderr = ssh.exec_command(
+                es8.START_ES + es8.fill(es8.VERIFY_ES, TRIES=60), timeout=420)
+            stdin.close()
+            out = stdout.read().decode(errors="replace").strip()
+            if stdout.channel.recv_exit_status() != 0:
+                raise Exception(f"Unable to start Elasticsearch on {ip}: "
+                                f"{out[-3000:]}")
+            log.info(f"Elasticsearch started on {ip}")
+        finally:
+            ssh.close()
 
 def create_fallback_ssh_config(ssh, host):
     """Create a completely new SSH config as fallback for problematic modern distributions"""
@@ -647,9 +632,26 @@ GatewayPorts no
 def post_provisioner(host, username, ssh_key_path, modify_hosts=False):
         ssh = paramiko.SSHClient()
         ssh.set_missing_host_key_policy(paramiko.AutoAddPolicy())
-        ssh.connect(host,
-                    username=username,
-                    key_filename=ssh_key_path)
+        # A VM the cloud API reports as ready may still be booting, so sshd is
+        # not listening yet. Provisioning a lone VM (e.g. Azure's single
+        # elastic-fts additional-pool VM) connected 60ms after "VM ready", got
+        # "Unable to connect to port 22" and aborted the whole dispatch, so
+        # retry for a few minutes before giving up.
+        deadline = time.time() + 300
+        while True:
+            try:
+                ssh.connect(host,
+                            username=username,
+                            key_filename=ssh_key_path,
+                            timeout=30)
+                break
+            except (paramiko.ssh_exception.NoValidConnectionsError,
+                    paramiko.ssh_exception.SSHException,
+                    socket.error) as e:
+                if time.time() > deadline:
+                    raise
+                log.info(f"SSH to {host} not ready yet ({e}); retrying in 10s")
+                time.sleep(10)
 
         # Detect OS version for modern distribution handling
         stdin, stdout, stderr = ssh.exec_command("cat /etc/redhat-release 2>/dev/null || cat /etc/os-release 2>/dev/null || echo 'unknown'")
@@ -1414,6 +1416,15 @@ AZ_OS_IMAGE_REFERENCE_MAP = {
         "sku": "ntg_azurelinux_3_gen2",
         "version": "latest",
     },
+    # Debian's own free image. It has no marketplace purchase plan, and sending
+    # a 'plan' block for an image that has none fails the create, hence the flag.
+    "debian12": {
+        "publisher": "Debian",
+        "offer": "debian-12",
+        "sku": "12-gen2",
+        "version": "latest",
+        "has_plan": False,
+    },
 }
 
 
@@ -1424,11 +1435,10 @@ def az_get_servers(name, count, os, type, ssh_public_key_path, ssh_private_key_p
     if type == "elastic-fts":
         '''
         The elastic-fts Instances are created with the following config
-        OS - Centos7
-        Instance Type - Standard_B4ms
-        Elastic Search Version - 1.7.3
+        OS - Debian 12, like the on-prem elastic-fts pool and the AWS ES AMI
+        Elastic Search Version - 8.17.0 (see install_elastic_search)
         '''
-        os = "centos7"
+        os = "debian12"
 
     subscription_id = OS.environ["BACKUP_RESTORE_AZURE_SUBSCRIPTION_KEY"]
     resource_group = 'qe-os-certify'
@@ -1518,9 +1528,14 @@ def az_get_servers(name, count, os, type, ssh_public_key_path, ssh_private_key_p
 
     # cloud-init script injected at VM creation time so PubkeyAcceptedAlgorithms
     # is set before the first SSH connection (post_provisioner) is attempted.
+    # OpenSSH < 8.5 (CentOS 7's 7.4, used for the elastic-fts additional pool)
+    # only knows the old name PubkeyAcceptedKeyTypes and refuses to start on the
+    # new one ("Bad configuration option: PubkeyAcceptedAlgorithms"), which
+    # killed sshd on that VM for good, so fall back to the old name there.
     az_cloud_init = base64.b64encode("""#cloud-config
 runcmd:
   - echo 'PubkeyAcceptedAlgorithms +ssh-rsa' >> /etc/ssh/sshd_config
+  - sshd -t 2>/dev/null || sed -i 's/^PubkeyAcceptedAlgorithms +ssh-rsa$/PubkeyAcceptedKeyTypes +ssh-rsa/' /etc/ssh/sshd_config
   - systemctl restart sshd 2>/dev/null || systemctl restart ssh
 """.encode()).decode()
 
@@ -1531,11 +1546,6 @@ runcmd:
         nic_name = vm_name + '_nic'
         vm_params = {
             'location': location,
-            'plan': {
-                'name': image_reference['sku'],
-                'publisher': image_reference['publisher'],
-                'product': image_reference['offer']
-            },
             'properties': {
                 'osProfile': {
                     'computerName': vm_name,
@@ -1569,6 +1579,12 @@ runcmd:
                 }
             }
         }
+        if image_reference.get('has_plan', True):
+            vm_params['plan'] = {
+                'name': image_reference['sku'],
+                'publisher': image_reference['publisher'],
+                'product': image_reference['offer']
+            }
         log.info("Submitting VM creation for {}".format(vm_name))
         poller = compute_client.virtual_machines.begin_create_or_update(
             resource_group, vm_name, vm_params)

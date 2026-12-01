@@ -147,6 +147,14 @@ class NodeHelper:
         return os
 
     def uninstall_cb(self):
+        # The deb uninstall command runs apt update / apt install chrony / apt-get
+        # purge, and on a freshly booted Ubuntu node unattended-upgrades is holding
+        # the dpkg lock, so those block for minutes (3 of 6 ubuntu24nonroot nodes
+        # spent ~9 minutes here and the whole 1800s install budget ran out before
+        # apt-get install started). Neutralize it before uninstalling, not only in
+        # pre_install_cb. Done before the root re-login below because it handles
+        # nonroot itself and restores ssh_username to "nonroot" when it finishes.
+        self.disable_unattended_upgrades()
         need_nonroot_relogin = False
         if self.shell.nonroot:
             self.node.ssh_username = "root"
@@ -245,11 +253,16 @@ class NodeHelper:
             root_shell.execute_command(stop_cmd, debug=self.params["debug_logs"])
 
             iters = max(1, grace // 5)
+            # The bracketed patterns stop pgrep/pkill -f from matching the shell
+            # running this command, whose own command line contains the pattern.
+            # Unbracketed, the wait below always ran its full grace (exactly 120s
+            # on every node) and the pkill in recover_cmd killed its own shell
+            # before dpkg --configure -a could run.
             # apt.systemd.daily is the wrapper script apt-daily*.service runs; unattended-upgrade
             # is the upgrader it invokes. Wait for either to drain on its own first.
             wait_cmd = (
                 "for i in $(seq 1 {0}); do "
-                "  pgrep -f 'unattended-upgrade|apt.systemd.daily' >/dev/null 2>&1 || exit 0; "
+                "  pgrep -f '[u]nattended-upgrade|[a]pt.systemd.daily' >/dev/null 2>&1 || exit 0; "
                 "  sleep 5; "
                 "done; exit 1"
             ).format(iters)
@@ -257,8 +270,8 @@ class NodeHelper:
 
             recover_cmd = (
                 "flag=clean; "
-                "if pgrep -f 'unattended-upgrade|apt.systemd.daily' >/dev/null 2>&1; then "
-                "  pkill -9 -f 'unattended-upgrade|apt.systemd.daily' 2>/dev/null; "
+                "if pgrep -f '[u]nattended-upgrade|[a]pt.systemd.daily' >/dev/null 2>&1; then "
+                "  pkill -9 -f '[u]nattended-upgrade|[a]pt.systemd.daily' 2>/dev/null; "
                 "  sleep 2; flag=killed; "
                 "fi; "
                 "if fuser /var/lib/dpkg/lock-frontend /var/lib/dpkg/lock >/dev/null 2>&1 "

@@ -2835,6 +2835,21 @@ class CouchbaseCluster:
             self.__log.warning(
                 "pin_node_identity failed on %s: %s", getattr(node, 'ip', '?'), e)
 
+    def __restart_unjoined_nodes(self, nodes):
+        for node in nodes:
+            self.__log.warning("%s did not join; restarting couchbase on it "
+                               "before retrying the add" % node.ip)
+            shell = RemoteMachineShellConnection(node)
+            try:
+                shell.restart_couchbase()
+            finally:
+                shell.disconnect()
+            NodeHelper.wait_service_started(node, wait_time=180)
+            if not RestHelper(RestConnection(node)).is_ns_server_running(
+                    timeout_in_seconds=180):
+                raise FTSException("ns_server did not come back on %s after "
+                                   "restart" % node.ip)
+
     def __init_nodes(self):
         """Initialize all nodes. Rename node to hostname
         if needed by test.
@@ -2920,6 +2935,13 @@ class CouchbaseCluster:
         return True
 
     def get_mem_quota(self):
+        try:
+            kv_quota = int(RestConnection(self.__master_node).get_pools_default()
+                           .get("memoryQuota", 0))
+        except Exception:
+            kv_quota = 0
+        if kv_quota and (not self.__mem_quota or kv_quota < self.__mem_quota):
+            return kv_quota
         return self.__mem_quota
 
     def get_nodes(self):
@@ -2993,15 +3015,22 @@ class CouchbaseCluster:
                 time.sleep(30)
                 try:
                     rest = RestConnection(self.__master_node)
-                    statuses = rest.node_statuses()
-                    member_ips = {s.ip for s in statuses}
-                    missing = [n.ip for n in nodes_to_add if n.ip not in member_ips]
+                    member_ips = {s.ip for s in rest.node_statuses()}
+                    missing = [n for n in nodes_to_add if n.ip not in member_ips]
                     if missing:
-                        raise Exception("nodes %s never joined" % missing)
-                    rest.rebalance(otpNodes=[s.id for s in statuses],
-                                   ejectedNodes=[])
-                    if not rest.monitorRebalance():
-                        raise Exception("retried rebalance did not complete")
+                        self.__restart_unjoined_nodes(missing)
+                        self.__clusterop.async_rebalance(
+                            self.__nodes,
+                            missing,
+                            [],
+                            use_hostnames=self.__use_hostname,
+                            services=[n.services for n in missing]).result()
+                    else:
+                        statuses = rest.node_statuses()
+                        rest.rebalance(otpNodes=[s.id for s in statuses],
+                                       ejectedNodes=[])
+                        if not rest.monitorRebalance():
+                            raise Exception("retried rebalance did not complete")
                 except Exception as retry_err:
                     raise FTSException("Unable to initialize cluster with config "
                                        "%s: %s (retry: %s)"
@@ -7315,6 +7344,19 @@ class FTSBaseTest(unittest.TestCase):
         for manager in self.task_managers:
             manager.shutdown(True)
 
+    def ensure_default_bucket(self):
+        try:
+            return self._cb_cluster.get_bucket_by_name('default')
+        except Exception:
+            pass
+        bucket_size = max(256, int(self._cb_cluster.get_mem_quota()) - 1250)
+        self.log.info("default_bucket=False in this run; creating 'default' "
+                      "({0} MB) for this test".format(bucket_size))
+        self._cb_cluster.create_default_bucket(
+            bucket_size, self._num_replicas,
+            bucket_type=self._input.param("bucket_type", "membase"))
+        return self._cb_cluster.get_bucket_by_name('default')
+
     def load_employee_dataset(self, num_items=None):
         """
             Loads the default JSON dataset
@@ -7723,6 +7765,11 @@ class FTSBaseTest(unittest.TestCase):
                                     f"treating indexing as complete")
                                 num_mutations_to_index = 0
                                 break
+                        if (backlog_stable_polls >= 6 and container_doc_count > 0
+                                and self._backlog_is_only_system_events(
+                                    index, num_mutations_to_index, container_doc_count)):
+                            num_mutations_to_index = 0
+                            break
                         self.sleep(5, f"num_mutations_to_index: {num_mutations_to_index} > 0")
                     else:
                         break
@@ -7731,6 +7778,42 @@ class FTSBaseTest(unittest.TestCase):
                         f"num_mutations_to_index: {num_mutations_to_index} > 0 for "
                         f"'{index.name}' within the {wait_timeout}s "
                         f"index_wait_timeout")
+
+    # Every vBucket on 7.6+ starts at seqno 3: the _system scope and its
+    # collections are created in it before any document lands. FTS never moves
+    # a partition past seq 0 for a vBucket that holds no docs, so the stat
+    # num_mutations_to_index (KV high seqno minus FTS seq, summed) keeps 3 per
+    # empty vBucket forever - 924 empty of 1024 at items=100 is the 2772 the
+    # AWS fts_3 runs sat on for the whole index_wait_timeout.
+    SYSTEM_EVENTS_PER_VBUCKET = 3
+
+    def _backlog_is_only_system_events(self, index, backlog, container_doc_count):
+        """True when a stuck num_mutations_to_index can be nothing but the
+        system-event seqnos of empty vBuckets: the index already holds every doc
+        in its source and the backlog is no larger than 3 per vBucket."""
+        try:
+            indexed = index.get_indexed_doc_count()
+        except Exception:
+            return False
+        if indexed != container_doc_count:
+            return False
+        num_vbuckets = 1024
+        try:
+            rest = RestConnection(self._cb_cluster.get_master_node())
+            num_vbuckets = int(rest.get_bucket_json(index._source_name)
+                               .get("numVBuckets", num_vbuckets))
+        except Exception as e:
+            self.log.info(f"Could not read numVBuckets for "
+                          f"{index._source_name}, assuming {num_vbuckets}: {e}")
+        if backlog > self.SYSTEM_EVENTS_PER_VBUCKET * num_vbuckets:
+            return False
+        self.log.warning(
+            f"num_mutations_to_index for '{index.name}' is stuck at {backlog} "
+            f"while the index holds all {indexed} source docs; that is within "
+            f"the {self.SYSTEM_EVENTS_PER_VBUCKET} system-event seqnos per "
+            f"vBucket ({num_vbuckets} vBuckets) FTS never advances past for "
+            f"empty vBuckets, so treating indexing as complete")
+        return True
 
     def construct_plan_params(self):
 
