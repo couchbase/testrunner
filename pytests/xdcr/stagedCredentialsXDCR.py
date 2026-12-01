@@ -181,20 +181,26 @@ class StagedCredentialsXDCR(XDCRNewBaseTest):
         except Exception as e:
             self.log.warning(f"Error deleting user: {e}")
 
-    def _get_replication_status(self):
-        """Get the connectivity status of remote cluster references."""
-        remote_clusters = self.src_rest.get_remote_clusters()
+    def _get_replication_status(self, node=None):
+        """Get the connectivity status of remote cluster references.
+
+        Each node reports its own goxdcr's view of a reference. `node` reads that
+        node; the default is the source master.
+        """
+        rest = RestConnection(node) if node is not None else self.src_rest
+        remote_clusters = rest.get_remote_clusters()
         statuses = {}
         for rc in remote_clusters:
             statuses[rc['name']] = rc.get('connectivityStatus', 'UNKNOWN')
         return statuses
 
-    def _wait_for_connectivity_status(self, expected_status, timeout=60, interval=5):
+    def _wait_for_connectivity_status(self, expected_status, timeout=60, interval=5, node=None):
         """Wait for remote cluster to reach expected connectivity status."""
-        self.log.info(f"Waiting for connectivity status: {expected_status}")
+        where = f" on {node.ip}" if node is not None else ""
+        self.log.info(f"Waiting for connectivity status: {expected_status}{where}")
         end_time = time.time() + timeout
         while time.time() < end_time:
-            statuses = self._get_replication_status()
+            statuses = self._get_replication_status(node)
             for name, status in statuses.items():
                 if status == expected_status:
                     self.log.info(f"Remote cluster '{name}' reached status: {status}")
@@ -207,13 +213,14 @@ class StagedCredentialsXDCR(XDCRNewBaseTest):
         """Wait for replication to recover and show RC_OK status."""
         return self._wait_for_connectivity_status("RC_OK", timeout=timeout)
 
-    def _wait_for_auth_error(self, timeout=60, interval=5):
+    def _wait_for_auth_error(self, timeout=60, interval=5, node=None):
         """Wait for authentication error or any error status."""
-        self.log.info("Waiting for authentication error status")
+        where = f" on {node.ip}" if node is not None else ""
+        self.log.info(f"Waiting for authentication error status{where}")
         error_statuses = ["RC_AUTH_ERR", "RC_ERROR", "RC_DEGRADED"]
         end_time = time.time() + timeout
         while time.time() < end_time:
-            statuses = self._get_replication_status()
+            statuses = self._get_replication_status(node)
             for name, status in statuses.items():
                 if status in error_statuses:
                     self.log.info(f"Remote cluster '{name}' reached error status: {status}")
@@ -244,9 +251,9 @@ class StagedCredentialsXDCR(XDCRNewBaseTest):
             self.log.error(f"Failed to change password: {content}")
         return status
 
-    def _kill_goxdcr(self, cluster, wait_to_recover=True):
-        """Kill goxdcr process on all nodes in a cluster."""
-        for node in cluster.get_nodes():
+    def _kill_goxdcr(self, cluster, wait_to_recover=True, nodes=None):
+        """Kill goxdcr on `nodes` of a cluster (every node by default)."""
+        for node in nodes or cluster.get_nodes():
             shell = RemoteMachineShellConnection(node)
             try:
                 cmd = 'pkill -9 goxdcr || true'
@@ -259,6 +266,55 @@ class StagedCredentialsXDCR(XDCRNewBaseTest):
 
         if wait_to_recover:
             self.sleep(15, "Waiting for goxdcr to restart")
+
+    def _restart_goxdcr_on_one_src_node(self):
+        """Restart goxdcr on one C1 node other than the master, and return that node.
+
+        Only a running goxdcr tries staged credentials: its periodic refresh retries
+        a 401 with them, promotes them on success and writes the promoted reference
+        to metakv, where a node whose goxdcr is starting picks it up. A starting
+        goxdcr uses the primary credentials only (MB-74992, resolved As Designed).
+        Restarting goxdcr on every C1 node while the primary credentials fail would
+        leave no node to try the staged ones, so the master's goxdcr keeps running.
+        """
+        # pkill acts on a whole host, so the node must be on another host.
+        others = [n for n in self.src_cluster.get_nodes() if n.ip != self.src_master.ip]
+        if not others:
+            self.fail("This test needs a second C1 node on another host: one goxdcr "
+                      "restarts while the master's keeps running")
+        restarted = others[0]
+        self._kill_goxdcr(self.src_cluster, wait_to_recover=True, nodes=[restarted])
+        return restarted
+
+    def _wait_for_status_on_nodes(self, expected_status, nodes, timeout=120):
+        """Wait until every node in `nodes` reports `expected_status`."""
+        end_time = time.time() + timeout
+        return all(self._wait_for_connectivity_status(
+            expected_status, timeout=max(1, end_time - time.time()), node=node)
+            for node in nodes)
+
+    def _wait_for_promotion(self, expected_username, nodes, timeout=60, interval=5):
+        """Wait until every node in `nodes` reports `expected_username` as the
+        reference's primary user, with nothing left staged."""
+        def promoted(node):
+            refs = RestConnection(node).get_remote_clusters_with_stage()
+            for rc in refs:
+                stage = rc.get('stage')
+                staged_user = stage.get('username') if isinstance(stage, dict) else None
+                if rc.get('username') != expected_username or staged_user:
+                    return False
+            return bool(refs)
+
+        pending = list(nodes)
+        end_time = time.time() + timeout
+        while True:
+            pending = [node for node in pending if not promoted(node)]
+            if not pending or time.time() >= end_time:
+                break
+            time.sleep(interval)
+        for node in pending:
+            self.log.warning(f"'{expected_username}' not promoted on {node.ip} within {timeout}s")
+        return not pending
 
     def _load_docs_with_pillowfight(self, server, items, bucket="default",
                                      batch=1000, docsize=100, rate_limit=100000):
@@ -580,6 +636,10 @@ class StagedCredentialsXDCR(XDCRNewBaseTest):
         """
         Test staging incorrect credentials.
         When primary fails and staged is also wrong, replication should fail.
+
+        goxdcr restarts on one C1 node only: the master's goxdcr keeps running and
+        is the one that tries the staged credentials (see
+        _restart_goxdcr_on_one_src_node).
         """
         # Setup XDCR
         self.setup_xdcr_and_load()
@@ -597,9 +657,8 @@ class StagedCredentialsXDCR(XDCRNewBaseTest):
         self._change_admin_password(self.dest_master, original_password, new_password)
         self.dest_master.rest_password = new_password
         try:
-            # Kill goxdcr to force re-authentication with new credentials
-            self.log.info("Restarting goxdcr to force re-authentication")
-            self._kill_goxdcr(self.src_cluster, wait_to_recover=True)
+            self.log.info("Restarting goxdcr on one source node")
+            restarted = self._restart_goxdcr_on_one_src_node()
 
             # Load documents to force XDCR to attempt replication with invalid credentials
             self.log.info("Loading 10000 documents to trigger replication attempts")
@@ -609,24 +668,29 @@ class StagedCredentialsXDCR(XDCRNewBaseTest):
             # Wait for auth error to be detected
             self.sleep(60, "Waiting for XDCR to detect auth failure")
 
-            # Check for auth error
+            # The master has tried the primary and the staged credentials, so it must
+            # report an error status. RC_INIT is not one: it is what a goxdcr reports
+            # before it has tried anything.
             has_error = self._wait_for_auth_error(timeout=120)
-
-            # Log final status for debugging
             statuses = self._get_replication_status()
             self.log.info(f"Replication statuses after both creds invalid: {statuses}")
 
-            # If we didn't get auth error status, check if replication is NOT OK
-            if not has_error:
-                has_error = all(s != "RC_OK" for s in statuses.values()) if statuses else False
-                self.log.info(f"Checking if replication is not OK: {has_error}")
+            # The restarted node uses the primary credentials only, and reports RC_INIT
+            # today (MB-75927), so require only that it is not RC_OK.
+            restarted_statuses = self._get_replication_status(restarted)
+            self.log.info(f"Statuses on restarted node {restarted.ip}: {restarted_statuses}")
+            restarted_not_ok = bool(restarted_statuses) and \
+                all(s != "RC_OK" for s in restarted_statuses.values())
         finally:
             # Restore even if a step above failed: tearDown, and every later test,
             # authenticate to this cluster with the original password.
             self._change_admin_password(self.dest_master, new_password, original_password)
             self.dest_master.rest_password = original_password
 
-        self.assertTrue(has_error, "Replication should show error with invalid staged credentials")
+        self.assertTrue(has_error, "The source master should report an error status "
+                                   "with invalid staged credentials")
+        self.assertTrue(restarted_not_ok, f"{restarted.ip} should not report RC_OK "
+                                          f"with invalid credentials")
 
     def test_role_change_during_staging(self):
         """
@@ -670,6 +734,10 @@ class StagedCredentialsXDCR(XDCRNewBaseTest):
         """
         Test behavior when both primary and staged credentials are invalid.
         Replication should stop and resume when correct credentials are provided.
+
+        goxdcr restarts on one C1 node only. The master's goxdcr keeps running and
+        promotes the correct staged credentials; the restarted node picks the
+        promotion up from metakv (see _restart_goxdcr_on_one_src_node).
         """
         # Setup XDCR
         self.setup_xdcr_and_load()
@@ -685,9 +753,8 @@ class StagedCredentialsXDCR(XDCRNewBaseTest):
         self._change_admin_password(self.dest_master, original_password, new_password)
         self.dest_master.rest_password = new_password
         try:
-            # Kill goxdcr to force re-authentication with new credentials
-            self.log.info("Restarting goxdcr to force re-authentication")
-            self._kill_goxdcr(self.src_cluster, wait_to_recover=True)
+            self.log.info("Restarting goxdcr on one source node")
+            restarted = self._restart_goxdcr_on_one_src_node()
 
             # Load documents to trigger replication with invalid credentials
             self.log.info("Loading documents to trigger replication attempts")
@@ -697,9 +764,17 @@ class StagedCredentialsXDCR(XDCRNewBaseTest):
             # Wait for failure to be detected
             self.sleep(90, "Waiting for credential failures to be detected")
 
-            # Check status
-            statuses = self._get_replication_status()
-            self.log.info(f"Replication statuses with both creds invalid: {statuses}")
+            # The master has tried both credentials and must report an error. The
+            # restarted node reports RC_INIT today (MB-75927), so require only that it
+            # is not RC_OK.
+            self.assertTrue(self._wait_for_auth_error(timeout=60),
+                            "The source master should report an error status "
+                            "while both credentials are invalid")
+            statuses = self._get_replication_status(restarted)
+            self.log.info(f"Statuses on restarted node {restarted.ip}: {statuses}")
+            self.assertTrue(statuses and all(s != "RC_OK" for s in statuses.values()),
+                            f"{restarted.ip} should not report RC_OK "
+                            f"while both credentials are invalid")
 
             # Now fix by creating a valid user and staging correct credentials
             self._create_xdcr_user(self.dest_master, "recovery_user", "recovery_pass",
@@ -710,16 +785,24 @@ class StagedCredentialsXDCR(XDCRNewBaseTest):
             gen = BlobGenerator("recovery-", "recovery-", self._value_size, end=1000)
             self.src_cluster.load_all_buckets_from_generator(gen)
 
-            # Replication should recover with the new staged credentials
-            self.sleep(30, "Waiting for credential rotation")
-            recovered = self._wait_for_replication_to_recover(timeout=120)
+            # The master promotes recovery_user and the restarted node takes the
+            # promotion from metakv, so every source node must recover and use it.
+            src_nodes = self.src_cluster.get_nodes()
+            self.assertTrue(self._wait_for_status_on_nodes("RC_OK", src_nodes, timeout=150),
+                            "Replication should recover on every source node "
+                            "after staging correct credentials")
+            self.assertTrue(self._wait_for_promotion("recovery_user", src_nodes),
+                            "recovery_user should be promoted to primary on every source node")
         finally:
             # Restore even if a step above failed: tearDown, and every later test,
             # authenticate to this cluster with the original password.
             self._change_admin_password(self.dest_master, new_password, original_password)
             self.dest_master.rest_password = original_password
 
-        self.assertTrue(recovered, "Replication should recover after staging correct credentials")
+        # recovery_user is now the primary user on every source node, so the restored
+        # Administrator password plays no part in this: the documents loaded while the
+        # credentials were invalid must reach C2 through recovery_user.
+        self._wait_for_replication_to_catchup(timeout=600)
 
     def test_goxdcr_restart_after_staging(self):
         """

@@ -1,5 +1,6 @@
 from threading import Thread
 import copy
+import time
 
 from couchbase_helper.documentgenerator import BlobGenerator
 from remote.remote_util import RemoteMachineShellConnection
@@ -1069,32 +1070,56 @@ class unidirectional(XDCRNewBaseTest):
         except XDCRException as e:
             self.fail(f"Exception while verifying existence of replication: {e}")
 
+    def _count_repl_deleted_alerts(self):
+        """Replication-deleted alerts in info.log and its rotated files, summed over
+        the source nodes.
+        Only the orchestrator logs them, and that need not be the node the
+        replication was deleted through."""
+        log_file_path = '/opt/couchbase/var/lib/couchbase/logs/info.log'
+        total = 0
+        for node in self.src_cluster.get_nodes():
+            shell = RemoteMachineShellConnection(node)
+            try:
+                output, error = shell.execute_command(
+                    f"zgrep -a -h -F 'XDCR replication link between the local bucket' "
+                    f"{log_file_path}* | grep -a -cF 'has been removed'")
+            finally:
+                shell.disconnect()
+            if not output or not output[0].strip().isdigit():
+                self.fail(f"Could not search {log_file_path} on {node.ip}: {output} {error}")
+            count = int(output[0].strip())
+            self.log.info(f"{node.ip}: {count} replication-deleted alert(s) in {log_file_path}")
+            total += count
+        return total
+
+    def _wait_for_repl_deleted_alerts(self, baseline, expected, timeout=180):
+        """Wait until `expected` alerts were logged since `baseline` was counted"""
+        end_time = time.time() + timeout
+        while True:
+            found = self._count_repl_deleted_alerts() - baseline
+            if found >= expected:
+                self.log.info(f"Found {found} replication-deleted alert(s), expected {expected}")
+                return
+            if time.time() > end_time:
+                self.fail(f"Found {found} replication-deleted alert(s) on the source nodes "
+                          f"{timeout}s after the delete, expected {expected}")
+            self.sleep(10, f"{found}/{expected} replication-deleted alerts logged")
+
     def test_alert_when_repl_deleted(self):
         master_rest = RestConnection(self.src_master)
-        master_remote = RemoteMachineShellConnection(self.src_master)
         self.setup_xdcr()
         self.sleep(90)
         status = master_rest.set_alerts_settings('couchbase@localhost', 'root@localhost', 'user', 'pwd', alerts='xdcr_replication_deleted',)
         if not status:
             self.fail("Did not set alert settings")
+        alerts_before = self._count_repl_deleted_alerts()
         master_rest.remove_all_replications()
-        self.sleep(90)
-        log_file_path = '/opt/couchbase/var/lib/couchbase/logs/info.log'
-        pattern = 'XDCR replication link between the local bucket'
-        cmd  =  f"grep -F '{pattern}' {log_file_path} | grep -F 'has been removed'"
-        o, e, exit_code = master_remote.execute_command(cmd, use_channel=True, timeout=100, get_exit_code=True)
-        if exit_code==0:
-            self.log.info(f"Found pattern '{pattern}' in log")
-        else:
-            self.fail(f"Pattern {pattern} not found in log file {log_file_path}")
-        self.log.info(f"Output: {o}")
-        self.log.error(f"Error: {e}")
+        self._wait_for_repl_deleted_alerts(alerts_before, 1)
 
     def test_alert_when_multiple_repl_deleted(self):
         n_replications = self._input.param("n_replications", 2)
         master_rest = RestConnection(self.src_master)
         dest_rest = RestConnection(self.dest_master)
-        master_remote = RemoteMachineShellConnection(self.src_master)
 
         # Create buckets on source and destination clusters
         self.log.info(f"Creating {n_replications} buckets on source and destination clusters")
@@ -1156,33 +1181,8 @@ class unidirectional(XDCRNewBaseTest):
         self.log.info("Alert settings configured for xdcr_replication_deleted")
 
         # Delete all replications
+        alerts_before = self._count_repl_deleted_alerts()
         master_rest.remove_all_replications()
         self.log.info("Removed all replications")
-
-        self.sleep(90, "Waiting for alerts to be logged")
-
-        # Verify the number of occurrences of the pattern in the log file
-        log_file_path = '/opt/couchbase/var/lib/couchbase/logs/info.log'
-        pattern = 'XDCR replication link between the local bucket'
-        cmd = f"grep -F '{pattern}' {log_file_path} | grep -F 'has been removed' | wc -l"
-        o, e, exit_code = master_remote.execute_command(cmd, use_channel=True, timeout=100, get_exit_code=True)
-
-        if exit_code != 0:
-            self.fail(f"Failed to execute grep command. Error: {e}")
-
-        # Parse the count from output
-        try:
-            count = int(o[0].strip()) if o else 0
-        except (ValueError, IndexError) as ex:
-            self.fail(f"Failed to parse pattern count from output: {o}. Exception: {ex}")
-
-        self.log.info(f"Found {count} occurrences of pattern '{pattern}' in log file")
-        self.log.info(f"Expected {n_replications} occurrences")
-
-        if count >= n_replications:
-            self.log.info(f"SUCCESS: Found {count} occurrences of replication deleted alerts, "
-                         f"expected at least {n_replications}")
-        else:
-            self.fail(f"FAILURE: Found {count} occurrences of replication deleted alerts, "
-                     f"but expected at least {n_replications}")
+        self._wait_for_repl_deleted_alerts(alerts_before, n_replications)
 

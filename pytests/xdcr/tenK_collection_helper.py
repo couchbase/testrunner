@@ -25,9 +25,9 @@ class TenKCollectionHelper:
         `result`.
 
         With 10K collections on small VMs a few of the hundreds of loader JVMs time
-        out ("Did not observe any item or terminal signal within 10000ms"), which
-        left those collections empty. Keys carry the run id and the pair, so a
-        reload upserts the same docs.
+        out ("Did not observe any item or terminal signal within 10000ms") or have
+        their writes refused (OUT_OF_MEMORY), which left those collections empty.
+        Keys carry the run id and the pair, so a reload upserts the same docs.
         """
         failed = list(result.failed_pairs)
         if not failed:

@@ -77,25 +77,21 @@ class MemoryTestXDCR(XDCRNewBaseTest):
         """
         shell = RemoteMachineShellConnection(node)
         try:
-            output, err, status_code = shell.execute_command(
-                "curl -s http://localhost:9998/debug/pprof/heap?debug=1",
-                get_exit_code=True, timeout=10, use_channel=True
+            # HeapInuse comes from the runtime.MemStats trailer. The "heap profile:"
+            # header holds sampled bytes, not scaled up: it read 0.24 MB on a node
+            # whose goxdcr reported 7.8 MB (131698)
+            output, err = shell.execute_command(
+                "curl -s 'http://localhost:9998/debug/pprof/heap?debug=1' | grep '^# HeapInuse'",
+                timeout=10
             )
-
-            if not output or status_code != 0:
-                self.log.warning(f"Failed to get pprof heap from {node.ip}: status={status_code}")
-                return None
-
-            # Parse format: "heap profile: <objs>: <inuse_space> [<alloc_objs>: <alloc_space>] ..."
-            first_line = output[0] if output else ""
-            match = re.search(r'heap profile:\s+\d+:\s+(\d+)\s+\[\d+:\s+(\d+)\]', first_line)
+            match = re.search(r'HeapInuse = (\d+)', output[0]) if output else None
 
             if match:
                 inuse_space = int(match.group(1))
                 self.log.info(f"Node {node.ip} heap inuse: {inuse_space:,} bytes ({inuse_space / BYTES_PER_MB:.2f} MB)")
                 return inuse_space
             else:
-                self.log.warning(f"Could not parse pprof heap output from {node.ip}: {first_line[:200]}")
+                self.log.warning(f"Could not read HeapInuse from {node.ip}: {output} {err}")
                 return None
 
         except Exception as e:
@@ -954,13 +950,7 @@ class MemoryTestXDCR(XDCRNewBaseTest):
         except Exception as e:
             self.fail("Memory footprint catchup failed: {}".format(e))
 
-        if initial_heap and active_heap:
-            pct_increase = ((active_heap - initial_heap) / initial_heap) * 100 if initial_heap > 0 else 0
-            self.log.info("Heap: initial={:.2f}MB, active={:.2f}MB, increase={:.1f}%".format(
-                initial_heap / BYTES_PER_MB, active_heap / BYTES_PER_MB, pct_increase))
-            if pct_increase > self.max_pct_increase:
-                self.fail("Heap increase {:.1f}% exceeds threshold {:.1f}%".format(
-                    pct_increase, self.max_pct_increase))
+        self._assert_heap_within_threshold(initial_heap, active_heap)
 
         self.verify_results()
         self.log.info("Memory footprint baseline test passed")

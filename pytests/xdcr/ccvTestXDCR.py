@@ -7,7 +7,7 @@ from TestInput import TestInputSingleton
 from testconstants import CB_VERSION_NAME
 from lib.couchbase_helper.documentgenerator import BlobGenerator
 from lib.remote.remote_util import RemoteMachineShellConnection
-from .xdcrnewbasetests import XDCRNewBaseTest
+from .xdcrnewbasetests import XDCRNewBaseTest, NodeHelper
 
 from pytests.xdcr.tenK_collection_helper import TenKCollectionHelper
 
@@ -22,18 +22,33 @@ class CCVTestXDCR(XDCRNewBaseTest):
         self.mobileimport_path = self.input.param("mobileimport_path", "/tmp/")
         # A conf value can keep its quotes (upgrade_version_package_url="https://..."),
         # and a quote left on the URL ends up in the dpkg path built from it.
-        self.couchbase_url = self.input.param("base_version_package_url", "https://latestbuilds.service.couchbase.com/builds/latestbuilds/couchbase-server/neo/7604/couchbase-server-enterprise_7.2.5-7604-linux_amd64.deb").strip('"\'')
-        self.couchbase_upgrade_url = self.input.param("upgrade_version_package_url", "https://latestbuilds.service.couchbase.com/builds/latestbuilds/couchbase-server/morpheus/3264/couchbase-server-enterprise_8.0.0-3264-linux_amd64.deb").strip('"\'')
+        # The defaults are GA packages from the releases archive. latestbuilds prunes
+        # old build directories: neo/7604 lost its .deb (CI 128232, 8.5.0-1510, wget
+        # exit 8) and morpheus/3264 is gone as well.
+        # The base must be 7.6.6 or later. Older buckets cannot be in a topology with
+        # ECCV-enabled buckets (docs: xdcr-enable-crossclusterversioning), and 7.2's
+        # memcached rejects the source's getMeta lookup of _vv and _mou together with
+        # 0xcf (SubdocXattrInvalidKeyCombo), so goxdcr retried forever and replicated
+        # nothing into the 7.2.5 clusters (CI 128776, 128790).
+        self.couchbase_url = self.input.param("base_version_package_url", "https://latestbuilds.service.couchbase.com/builds/releases/7.6.6/couchbase-server-enterprise_7.6.6-linux_amd64.deb").strip('"\'')
+        self.couchbase_upgrade_url = self.input.param("upgrade_version_package_url", "https://latestbuilds.service.couchbase.com/builds/releases/8.0.0/couchbase-server-enterprise_8.0.0-linux_amd64.deb").strip('"\'')
         self.use_mobile = self.input.param("use_mobile", False)
         restore_url = None
         try:
             if self._testMethodName in self.BASE_VERSION_TESTS:
                 installed_url = self._installed_package_url()
-                # Downgrading every node is only safe if the build can be fetched back.
+                # Downgrading every node is only safe if the build can be fetched back,
+                # and is pointless unless the base and upgrade packages can be fetched
+                # too. Check all three before any node is touched: a missing package
+                # found mid-install costs a reinstall of every node to put the job's
+                # build back.
                 remote_conn = RemoteMachineShellConnection(self.servers[0])
                 try:
-                    self._run_checked(remote_conn, f"wget -q --spider {installed_url}",
-                                      f"Reaching the restore build {installed_url}")
+                    for what, url in (("restore build", installed_url),
+                                      ("base package", self.couchbase_url),
+                                      ("upgrade package", self.couchbase_upgrade_url)):
+                        self._run_checked(remote_conn, f"wget -q --spider {url}",
+                                          f"Reaching the {what} {url}")
                 finally:
                     remote_conn.disconnect()
                 restore_url = installed_url
@@ -64,6 +79,13 @@ class CCVTestXDCR(XDCRNewBaseTest):
             self.cluster_d = None
 
     def tearDown(self):
+        # Putting the job's build back reinstalls every node, which wipes
+        # /opt/couchbase and its logs, and testrunner collects cbcollect only after
+        # tearDown, so a failed run's logs are taken here first (CI 128776 lost the
+        # 8.0 nodes' goxdcr logs that way).
+        if getattr(self, "_restore_url", None) and self._input.param("get-cbcollect-info", False) \
+                and self._test_failed():
+            NodeHelper.get_cbcollect_info(self.servers)
         try:
             super().tearDown()
         finally:
@@ -73,6 +95,17 @@ class CCVTestXDCR(XDCRNewBaseTest):
                 self.log.info(f"Reinstalling {restore_url.split('/')[-1]} on every node")
                 self._install_version(restore_url)
                 time.sleep(20)
+
+    def _test_failed(self):
+        """Whether the test body failed or errored. Python 3.10's unittest keeps
+        that on _outcome.errors until tearDown has run; 3.11 and later put it on
+        the result straight away."""
+        outcome = getattr(self, "_outcome", None)
+        if any(exc_info is not None for _, exc_info in getattr(outcome, "errors", None) or []):
+            return True
+        result = getattr(outcome, "result", None)
+        return any(test is self for test, _ in
+                   list(getattr(result, "failures", [])) + list(getattr(result, "errors", [])))
 
     def _installed_package_url(self):
         """URL of the package the job installed, read from the first node, so
@@ -139,8 +172,10 @@ class CCVTestXDCR(XDCRNewBaseTest):
         except Exception as e:
             self.fail(f"Failed to enable cross cluster versioning on {server.hostname}")
     def create_mixed_mode(self):
-        servers_to_upgrade = self.cluster_b.get_nodes()
-        servers_to_upgrade.extend(self.cluster_c.get_nodes())
+        # A new list: get_nodes() returns the cluster's own, and extending it put
+        # C3's nodes into C2, so every later per-node read of C2 also read C3
+        # (CI 128776 counted C2's _system collections twice).
+        servers_to_upgrade = self.cluster_b.get_nodes() + self.cluster_c.get_nodes()
         for node in servers_to_upgrade:
             try:
                 self._upgrade(node)

@@ -27,6 +27,7 @@ from membase.api.rest_client import RestConnection, Bucket
 from membase.helper.bucket_helper import BucketOperationHelper
 from membase.helper.cluster_helper import ClusterOperationHelper
 from memcached.helper.data_helper import MemcachedClientHelper
+from cb_tools.cbstats import Cbstats
 from remote.remote_util import RemoteMachineShellConnection
 from remote.remote_util import RemoteUtilHelper
 from security.auditmain import audit
@@ -725,6 +726,29 @@ class NodeHelper:
             finally:
                 shell.disconnect()
         return hostnames
+
+    @staticmethod
+    def restore_ini_hostnames(servers):
+        """Set the name of the nodes the ini addresses by hostname (AWS) again.
+        A node that leaves a cluster, such as a failed over master, keeps its name,
+        but ns_server no longer takes it as chosen by the user: the next add-node
+        run from it renames it to its private ip, and its certificate stops matching
+        the ini hostname (qa runs 97697, 97700, 97701). The name looks right until
+        then, so it is set every time. Nodes the ini lists by ip are left alone.
+        @param servers: list of server objects, none of them in a cluster yet.
+        """
+        for server in servers:
+            host = str(server.ip)
+            # An ipv4 address has no letters, an ipv6 address has colons
+            if "." not in host or ":" in host or not re.search("[a-zA-Z]", host):
+                continue
+            renamed, content = RestConnection(server).rename_node(
+                host, username=server.rest_username,
+                password=server.rest_password)
+            raise_if(
+                not renamed,
+                RenameNodeException(
+                    f"Server {server} is not renamed! Hostname {host}. Error {content}"))
 
     # Returns version like "x.x.x" after removing build number
     @staticmethod
@@ -1982,6 +2006,8 @@ class CouchbaseCluster:
                 self.__mem_quota = mem_quota
         if self.__use_hostname:
             self.__hostnames.update(NodeHelper.rename_nodes(self.__nodes))
+        else:
+            NodeHelper.restore_ini_hostnames(self.__nodes)
 
     def get_host_names(self):
         return self.__hostnames
@@ -4985,29 +5011,77 @@ class XDCRNewBaseTest(unittest.TestCase):
             self.fail("Replication restarted on one of the nodes, scroll above"
                       "for reason")
 
-    def get_collection_info(self, bucket, master, cbadmin_password="password"):
-        # execute_cbstats dereferences bucket.name — accept bare names too
+    _CBSTATS_COLLECTION_FIELD = re.compile(
+        r"^\s*(0x[0-9a-f]+):(0x[0-9a-f]+):(name|items):\s+(\S+)\s*$")
+
+    def get_collection_info(self, bucket, master, cbadmin_password="password",
+                            paths=None, timeout=600):
+        """({collection name: items on this node}, cbstats stderr) for `bucket`.
+
+        cbstats talks to the node's loopback. It used to dial <node ip>:11210,
+        and with node-to-node encryption at "strict" memcached refuses plaintext
+        from anywhere but loopback, so cbstats failed, its error was dropped and
+        callers got {} (CI 128233, 8.5.0-1510): the catch-up check then subtracted
+        nothing for the _system collections XDCR never replicates.
+
+        `paths` ("scope.collection") reads only those collections: a bucket with
+        10K collections otherwise prints hundreds of thousands of lines.
+        """
         if isinstance(bucket, str):
             bucket = Bucket(name=bucket)
-        print("Getting collection info for bucket: ", bucket.name)
-        print("Master: ", master)
         shell = RemoteMachineShellConnection(master)
-        nameOutput, error = shell.execute_cbstats(bucket, "collections",
-                                                   cbadmin_user="Administrator",
-                                                   cbadmin_password=cbadmin_password,
-                                                   options=" | grep ':name'")
-        itemsOutput, error = shell.execute_cbstats(bucket, "collections",
-                                                   cbadmin_user="Administrator",
-                                                   cbadmin_password=cbadmin_password,
-                                                   options=" | grep ':items'")
-        shell.disconnect()
-        # collection_names = []
+        try:
+            # Cbstats knows the binary path and memcached port of this install
+            # (cluster_run, Windows, macOS, non-root).
+            cbstats = Cbstats(shell)
+            cmd = "{0} localhost:{1} -u Administrator -p {2} -b {3} collections".format(
+                cbstats.cbstatCmd, cbstats.mc_port, cbadmin_password, bucket.name)
+            if paths:
+                cmd = "; ".join("{0} {1}".format(cmd, path) for path in paths)
+            output, error = shell.execute_command(cmd, debug=False, timeout=timeout)
+        finally:
+            shell.disconnect()
+        # Pair each name with its item count by (scope id, collection id).
+        fields = {}
+        for line in output or []:
+            m = self._CBSTATS_COLLECTION_FIELD.match(line)
+            if m:
+                fields.setdefault((m.group(1), m.group(2)), {})[m.group(3)] = m.group(4)
         collection_info = {}
-        if nameOutput and itemsOutput:
-            for x, y in zip(nameOutput, itemsOutput):
-                collection_info[x.split(":name:")[1].strip()] = int(y.split(":items:")[1].strip())
-                # collection_names.append(x.split(":name:")[1].strip())
+        for stats in fields.values():
+            if "name" in stats and "items" in stats:
+                collection_info[stats["name"]] = int(stats["items"])
+        if not collection_info and (error or not paths):
+            self.log.warning("cbstats collections for bucket {0} on {1} returned no collections: "
+                             "stdout {2} stderr {3}".format(bucket.name, master.ip,
+                                                            (output or [])[:5], error))
         return collection_info, error
+
+    _SYSTEM_COLLECTIONS = ("_system._query", "_system._mobile")
+
+    def _system_scope_items(self, cluster, bucket):
+        """Items in bucket's _system._query and _system._mobile across the
+        cluster, or None when a node could not be read.
+
+        The java loader with all_collections writes into every collection,
+        _system ones included, and XDCR never replicates _system._query, so a
+        source with those docs can never match its target on curr_items alone.
+        None rather than a partial sum: an undercount could make two clusters
+        that have not caught up look equal.
+        """
+        total = 0
+        for node in cluster.get_nodes():
+            try:
+                info, error = self.get_collection_info(bucket, node, paths=self._SYSTEM_COLLECTIONS,
+                                                       timeout=120)
+            except Exception as e:
+                self.log.warning("Could not read _system item counts for bucket {0} on {1}: {2}"
+                                 .format(bucket.name, node.ip, e))
+                return None
+            if not info and error:
+                return None
+            total += info.get("_query", 0) + info.get("_mobile", 0)
+        return total
 
     def get_incoming_replications(self, master):
         incoming_repl_uri = "xdcr/sourceClusters"
@@ -5254,6 +5328,17 @@ class XDCRNewBaseTest(unittest.TestCase):
                     return False, "exit={} stderr={}".format(
                         proc.returncode,
                         proc.stderr.decode("utf-8", "replace")[:200])
+                # The jar prints "Error <exception>" and still exits 0 when it gives
+                # up on a collection, e.g. while KV answers OUT_OF_MEMORY just after
+                # 10K collections are created (40 left empty in run 131784).
+                gave_up = [line for line in
+                           proc.stdout.decode("utf-8", "replace").splitlines()
+                           if line.startswith("Error ")]
+                if gave_up and not ac:
+                    return False, gave_up[0][:200]
+                if gave_up:
+                    log.error("Bulk load gave up on {} collection(s), first: {}".format(
+                        len(gave_up), gave_up[0][:200]))
                 return True, None
             except Exception as e:
                 return False, str(e)
@@ -5571,10 +5656,27 @@ class XDCRNewBaseTest(unittest.TestCase):
                         _count2 = bucket_stat_total(rest2, bucket.name, zoom=fetch_bucket_stats_by,
                                                     log=self.log, reasons=reasons)
                         seen_reasons.extend(r for r in reasons if r not in seen_reasons)
+                        # The java loader with all_collections also writes into _system._query,
+                        # which XDCR never replicates, so the raw counts of a source holding
+                        # such docs never meet. Read the _system counts next to the raw ones and
+                        # compare without them, every poll, not only after the timeout.
+                        _sys1 = _sys2 = 0
+                        if STAT_UNAVAILABLE not in (_count1, _count2) and _count1 != _count2:
+                            _sys1 = self._system_scope_items(cb_cluster, bucket)
+                            _sys2 = None if _sys1 is None else \
+                                self._system_scope_items(remote_cluster.get_dest_cluster(), bucket)
+                            if _sys1 is None or _sys2 is None:
+                                # A node that could not be read only costs this poll its early exit.
+                                _sys1 = _sys2 = 0
+                        _outside_system = ""
+                        if _sys1 or _sys2:
+                            _outside_system = " ({0} and {1} outside _system)".format(
+                                _count1 - _sys1, _count2 - _sys2)
 
-                        self.wait_interval(60, "Bucket: {0}, count in one cluster : {1} items, another : {2}. "
+                        self.wait_interval(60, "Bucket: {0}, count in one cluster : {1} items, another : {2}{3}. "
                                        "Waiting for replication to catch up ..".
-                                   format(bucket.name, _stat_shown(_count1), _stat_shown(_count2)))
+                                   format(bucket.name, _stat_shown(_count1), _stat_shown(_count2),
+                                          _outside_system))
                         if STAT_UNAVAILABLE in (_count1, _count2):
                             unavailable_polls += 1
                             self.log.warning("No complete item count for bucket {0} this poll ({1} in a row): {2}".format(
@@ -5587,6 +5689,11 @@ class XDCRNewBaseTest(unittest.TestCase):
                         last_good = (_count1, _count2)
                         if _count1 == _count2:
                             self.log.info("Replication caught up for bucket {0}: {1}".format(bucket.name, _count1))
+                            break
+                        if (_sys1 or _sys2) and _count1 - _sys1 == _count2 - _sys2:
+                            self.log.info("Replication caught up for bucket {0}: {1} items outside _system "
+                                          "(_system holds {2} on one cluster, {3} on the other)".format(
+                                              bucket.name, _count1 - _sys1, _sys1, _sys2))
                             break
                     else:
                         if STAT_UNAVAILABLE in (_count1, _count2):
@@ -5601,16 +5708,12 @@ class XDCRNewBaseTest(unittest.TestCase):
                         # and _system._mobile, which are NOT replicated. Subtract them from
                         # both sides so we compare replicated-item totals. Nodes missing
                         # these collections contribute zero.
-                        for node in cb_cluster.get_nodes():
-                            collections_info = self.get_collection_info(bucket, node)[0]
-                            self.log.info(collections_info)
-                            _count1 -= collections_info.get("_query", 0)
-                            _count1 -= collections_info.get("_mobile", 0)
-                        for node in remote_cluster.get_dest_cluster().get_nodes():
-                            dest_collections_info = self.get_collection_info(bucket, node)[0]
-                            self.log.info(dest_collections_info)
-                            _count2 -= dest_collections_info.get("_query", 0)
-                            _count2 -= dest_collections_info.get("_mobile", 0)
+                        _sys1 = self._system_scope_items(cb_cluster, bucket)
+                        _sys2 = self._system_scope_items(remote_cluster.get_dest_cluster(), bucket)
+                        self.log.info("_system items: {0} on one cluster, {1} on the other".format(
+                            _sys1, _sys2))
+                        _count1 -= _sys1 or 0
+                        _count2 -= _sys2 or 0
 
                         self.log.info(f"Count1: {_count1}, Count2: {_count2}")
 
@@ -6401,6 +6504,109 @@ class XDCRNewBaseTest(unittest.TestCase):
         self.log.warning(
             "Timeout: replications did not reach paused after {0}s".format(timeout))
         return False
+
+    def _get_all_replications(self):
+        """Return every XDCReplication object across all configured clusters.
+
+        Fails fast when none are found. An empty list means XDCR setup did not
+        create any replication; without this guard the auto-pause helpers would
+        silently no-op and let the tests that use them pass without validating
+        anything.
+        """
+        replications = []
+        for cluster in self.get_cb_clusters():
+            for remote_cluster in cluster.get_remote_clusters():
+                replications.extend(remote_cluster.get_replications())
+        if not replications:
+            self.fail("No XDCR replications found across any cluster; XDCR setup likely "
+                      "failed.")
+        return replications
+
+    def _pipeline_stop_targets(self, replications):
+        """{(node "ip:port", repl id): node} for each replication on every active KV
+        node of its own source cluster. A node never logs a stop for a replication it
+        does not source (116397), and a node a rebalance is still adding has no
+        pipeline yet, so neither is waited for."""
+        targets = {}
+        for repl in replications:
+            cluster = repl.get_src_cluster()
+            active = {(node.ip, str(node.port))
+                      for node in RestConnection(cluster.get_master_node()).get_nodes()}
+            matched = [node for node in cluster.get_nodes()
+                       if (node.ip, str(node.port)) in active and
+                       "kv" in str(getattr(node, "services", None) or "kv")]
+            if not matched:
+                self.log.warning(f"No active source node of {repl.get_repl_id()} matches "
+                                 f"{sorted(active)}; not waiting for its pipelines to stop")
+            for node in matched:
+                targets[(f"{node.ip}:{node.port}", repl.get_repl_id())] = node
+        return targets
+
+    # Every stop request ends in one of these goxdcr.log lines (pipeline_manager.go):
+    # stopped, stopped with errors, not in a stoppable state, or not running.
+    PIPELINE_STOPPED = (r'Pipeline [^ ]+ (has been stopped|is not running|is not in the right '
+                        r'state to be stopped)|Received error\(s\) when stopping pipeline [^ ]+')
+    # Logged once the stop has completed and the replication is found paused. Unlike
+    # the lines above, a restart caused by a settings change does not log it.
+    REPLICATION_PAUSED = r'Replication [^ ]+ has been paused'
+
+    def _pipeline_stop_counts(self, targets, pattern=PIPELINE_STOPPED):
+        """{target: goxdcr.log lines matching `pattern` for it}, one zgrep per node"""
+        counts = {key: 0 for key in targets}
+        nodes = {key[0]: node for key, node in targets.items()}
+        for node_key, node in nodes.items():
+            log_dir = NodeHelper.get_goxdcr_log_dir(node)
+            shell = RemoteMachineShellConnection(node)
+            try:
+                output, _ = shell.execute_command(
+                    f'zgrep -a -E -h -o "{pattern}" {log_dir}/goxdcr.log*')
+            finally:
+                shell.disconnect()
+            for line in output:
+                parts = line.split()
+                if len(parts) < 2:
+                    continue
+                repl_id = parts[-1] if parts[0] == "Received" else parts[1]
+                if (node_key, repl_id) in counts:
+                    counts[(node_key, repl_id)] += 1
+        return counts
+
+    def _wait_until_pipelines_stopped(self, targets, baseline, timeout=200,
+                                      pattern=PIPELINE_STOPPED):
+        """Wait until every target has finished a stop request since `baseline` was
+        read. goxdcr reports "paused" as soon as a pipeline starts to stop, but the
+        stop first waits for an ongoing periodic checkpoint (up to 180s; about one
+        checkpoint interval in practice) and keeps replicating meanwhile. Run 116390:
+        paused at 06:13:58, C2->C1 stopped at 06:14:46, so the divergent load written
+        at 06:14:03 replicated and no conflict was logged."""
+        start = time.time()
+        pending = set(baseline)
+        while pending and time.time() - start < timeout:
+            current = self._pipeline_stop_counts(targets, pattern)
+            pending = {key for key in pending if current.get(key, 0) <= baseline[key]}
+            if pending:
+                self.sleep(5, f"waiting for {len(pending)} pipeline(s) to finish stopping")
+        if pending:
+            self.fail(f"Pipelines {sorted(pending)} still running {timeout}s after the pause")
+        self.log.info(f"Pipelines stopped on every source node after {time.time() - start:.1f}s")
+
+    def pause_replications_and_wait_for_stop(self, clusters):
+        """Pause every replication sourced from `clusters` and return once their
+        pipelines have stopped on every source node.
+
+        pause_all_replications() only sets pauseRequested. The pipeline keeps
+        replicating until its stop completes, so docs loaded right after it go
+        through the old pipeline and are missing from the counters of the one
+        that starts on resume (131697)."""
+        names = [cluster.get_name() for cluster in clusters]
+        replications = [repl for repl in self._get_all_replications()
+                        if repl.get_src_cluster().get_name() in names]
+        targets = self._pipeline_stop_targets(replications)
+        baseline = self._pipeline_stop_counts(targets, self.REPLICATION_PAUSED)
+        for cluster in clusters:
+            cluster.pause_all_replications()
+        self._wait_until_pipelines_stopped(targets, baseline,
+                                           pattern=self.REPLICATION_PAUSED)
 
     def get_cluster_certificates(self, cluster):
         """Extract all trusted CA certificate PEMs from a cluster.

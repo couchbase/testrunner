@@ -1522,25 +1522,6 @@ class ConflictLoggingTests(XDCRNewBaseTest):
                 # Assert we have conflict logs
                 self.assertGreater(collection_count, 0, "Expected conflict logs to be generated during rebalance")
 
-    def _get_all_replications(self):
-        """Return every XDCReplication object across all configured clusters.
-
-        Fails fast when none are found. An empty list means XDCR setup did not
-        create any replication; without this guard the auto-pause helpers would
-        silently no-op - `_set_clog_pause_settings` would apply nothing and
-        `_is_any_replication_paused` would always return False, letting the
-        "no auto-pause" tests pass vacuously without validating anything.
-        """
-        replications = []
-        for cluster in self.get_cb_clusters():
-            for remote_cluster in cluster.get_remote_clusters():
-                replications.extend(remote_cluster.get_replications())
-        if not replications:
-            self.fail("No XDCR replications found across any cluster; XDCR setup likely "
-                      "failed. Cannot validate conflict-logging auto-pause without an "
-                      "active replication.")
-        return replications
-
     def _set_clog_pause_settings(self, threshold, duration, replication=None):
         """
         Set cLogPauseReplThreshold and cLogMonitorDuration on one or all replications.
@@ -1612,69 +1593,6 @@ class ConflictLoggingTests(XDCRNewBaseTest):
             self.fail(f"Replications {sorted(pending)} still not paused {timeout}s after "
                       f"pauseRequested=true")
         self.log.info(f"All {len(expected)} replications paused after {time.time() - start:.1f}s")
-
-    def _pipeline_stop_targets(self, replications):
-        """{(node "ip:port", repl id): node} for each replication on every active KV
-        node of its own source cluster. A node never logs a stop for a replication it
-        does not source (116397), and a node a rebalance is still adding has no
-        pipeline yet, so neither is waited for."""
-        targets = {}
-        for repl in replications:
-            cluster = repl.get_src_cluster()
-            active = {(node.ip, str(node.port))
-                      for node in RestConnection(cluster.get_master_node()).get_nodes()}
-            matched = [node for node in cluster.get_nodes()
-                       if (node.ip, str(node.port)) in active and
-                       "kv" in str(getattr(node, "services", None) or "kv")]
-            if not matched:
-                self.log.warning(f"No active source node of {repl.get_repl_id()} matches "
-                                 f"{sorted(active)}; not waiting for its pipelines to stop")
-            for node in matched:
-                targets[(f"{node.ip}:{node.port}", repl.get_repl_id())] = node
-        return targets
-
-    def _pipeline_stop_counts(self, targets):
-        """{target: times goxdcr finished a stop request for it}, one zgrep per node.
-        Every stop request ends in one of these lines (pipeline_manager.go): stopped,
-        stopped with errors, not in a stoppable state, or not running."""
-        counts = {key: 0 for key in targets}
-        nodes = {key[0]: node for key, node in targets.items()}
-        pattern = (r'Pipeline [^ ]+ (has been stopped|is not running|is not in the right '
-                   r'state to be stopped)|Received error\(s\) when stopping pipeline [^ ]+')
-        for node_key, node in nodes.items():
-            log_dir = NodeHelper.get_goxdcr_log_dir(node)
-            shell = RemoteMachineShellConnection(node)
-            try:
-                output, _ = shell.execute_command(
-                    f'zgrep -E -h -o "{pattern}" {log_dir}/goxdcr.log*')
-            finally:
-                shell.disconnect()
-            for line in output:
-                parts = line.split()
-                if len(parts) < 2:
-                    continue
-                repl_id = parts[-1] if parts[0] == "Received" else parts[1]
-                if (node_key, repl_id) in counts:
-                    counts[(node_key, repl_id)] += 1
-        return counts
-
-    def _wait_until_pipelines_stopped(self, targets, baseline, timeout=200):
-        """Wait until every target has finished a stop request since `baseline` was
-        read. goxdcr reports "paused" as soon as a pipeline starts to stop, but the
-        stop first waits for an ongoing periodic checkpoint (up to 180s; about one
-        checkpoint interval in practice) and keeps replicating meanwhile. Run 116390:
-        paused at 06:13:58, C2->C1 stopped at 06:14:46, so the divergent load written
-        at 06:14:03 replicated and no conflict was logged."""
-        start = time.time()
-        pending = set(baseline)
-        while pending and time.time() - start < timeout:
-            current = self._pipeline_stop_counts(targets)
-            pending = {key for key in pending if current.get(key, 0) <= baseline[key]}
-            if pending:
-                self.sleep(5, f"waiting for {len(pending)} pipeline(s) to finish stopping")
-        if pending:
-            self.fail(f"Pipelines {sorted(pending)} still running {timeout}s after the pause")
-        self.log.info(f"Pipelines stopped on every source node after {time.time() - start:.1f}s")
 
     def _wait_until_replications_resumed(self, timeout=60):
         """Poll until no replication reports pauseRequested.

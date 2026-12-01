@@ -52,6 +52,12 @@ GOXDCR_SIGNALS = {
     "pipeline_restart": "Try to fix Pipeline",
 }
 
+# goxdcr logs the pipeline_restart line for a first start it has to retry too:
+# a new replication whose source or target bucket topology is not cached yet
+# is built again 10s later (qa run 97696). No pipeline was running, so these
+# are reported as start_retried and are not restarts
+START_RETRY = "bucket topology does not have any cached data yet"
+
 
 class RateLimitXDCR(XDCRNewBaseTest):
 
@@ -59,6 +65,13 @@ class RateLimitXDCR(XDCRNewBaseTest):
         super().setUp()
         self.src_cluster = self.get_cb_cluster_by_name('C1')
         self.dest_cluster = self.get_cb_cluster_by_name('C2')
+        # The CI job passes java_sdk_client=True, but the Java loader neither
+        # records docs in the kv stores that convergence is measured against
+        # nor writes the keys _timed_reads reads back, and it loads `items`
+        # docs into every collection. Always use the Python loader here
+        self._use_java_sdk = False
+        for cluster in self.get_cb_clusters():
+            cluster.use_java_sdk = False
         # The base replaces _num_items with the collection density's doc
         # count (1000 for the default "low"), so read the conf value directly
         self.rl_items = int(self._input.param("items", 20000))
@@ -106,23 +119,36 @@ class RateLimitXDCR(XDCRNewBaseTest):
     # ------------------------------------------------------------------
     # Throttle configuration
     # ------------------------------------------------------------------
-    def _set_node_throttle(self, cluster, enabled, node_capacity=None):
+    def _set_node_throttle(self, cluster, enabled, node_capacity=None,
+                           timeout=30):
         """Set the cluster-wide node settings and read them back on every
         node of the cluster"""
         rest = RestConnection(cluster.get_master_node())
         rest.set_node_throttle_settings(throttle_enabled=enabled,
                                         node_capacity=node_capacity)
-        for node in cluster.get_nodes():
-            settings = RestConnection(node).get_node_throttle_settings()
-            self.assertEqual(
-                settings.get("throttle_enabled"), enabled,
-                "throttle_enabled on {0} reads {1} after setting {2}".format(
-                    node.ip, settings.get("throttle_enabled"), enabled))
-            if node_capacity is not None:
-                self.assertEqual(
-                    int(settings.get("node_capacity", -1)), int(node_capacity),
-                    "node_capacity on {0} reads {1} after setting {2}".format(
-                        node.ip, settings.get("node_capacity"), node_capacity))
+        expected = {"throttle_enabled": enabled}
+        if node_capacity is not None:
+            expected["node_capacity"] = int(node_capacity)
+        # The POST returns before every node has the new value: run 131242
+        # read throttle_enabled False on one node right after it was enabled
+        end_time = time.time() + timeout
+        while True:
+            mismatches = []
+            for node in cluster.get_nodes():
+                settings = RestConnection(node).get_node_throttle_settings()
+                for key, value in expected.items():
+                    if settings.get(key) != value:
+                        mismatches.append("{0} {1}={2}".format(
+                            node.ip, key, settings.get(key)))
+            if not mismatches:
+                return
+            if time.time() > end_time:
+                self.fail("{0} node throttle settings did not reach every node "
+                          "in {1}s (expected {2}): {3}".format(
+                              cluster.get_name(), timeout, expected,
+                              mismatches))
+            self.sleep(2, "Waiting for every node to report {0}".format(
+                expected))
 
     def _set_bucket_limits(self, cluster, bucket_name, reserved=None,
                            hard_limit=None):
@@ -285,16 +311,25 @@ class RateLimitXDCR(XDCRNewBaseTest):
 
     def _goxdcr_signal_counts(self):
         counts = dict.fromkeys(GOXDCR_SIGNALS, 0)
+        counts["start_retried"] = 0
         for node in self._cluster_nodes():
             for signal, pattern in GOXDCR_SIGNALS.items():
-                _, count = NodeHelper.check_goxdcr_log(node, pattern)
+                matches, count = NodeHelper.check_goxdcr_log(node, pattern)
+                if signal == "pipeline_restart":
+                    restarts = len(self._without_start_retries(matches))
+                    counts["start_retried"] += count - restarts
+                    count = restarts
                 counts[signal] += count
         return counts
+
+    @staticmethod
+    def _without_start_retries(lines):
+        return [line for line in lines if START_RETRY not in line]
 
     def _goxdcr_signal_delta(self, label=""):
         now = self._goxdcr_signal_counts()
         delta = {signal: now[signal] - self._goxdcr_baseline[signal]
-                 for signal in GOXDCR_SIGNALS}
+                 for signal in now}
         self.log.info("{0} goxdcr signals since setUp: {1}".format(
             label, delta))
         return delta
@@ -307,7 +342,7 @@ class RateLimitXDCR(XDCRNewBaseTest):
             for node in self._cluster_nodes():
                 matches, _ = NodeHelper.check_goxdcr_log(
                     node, GOXDCR_SIGNALS["pipeline_restart"])
-                for line in matches[-5:]:
+                for line in self._without_start_retries(matches)[-5:]:
                     self.log.error("{0}: {1}".format(node.ip, line))
             self.fail("{0}: {1} pipeline restart(s) while throttled, "
                       "see the goxdcr.log lines above".format(

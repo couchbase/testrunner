@@ -406,7 +406,7 @@ class compression(XDCRNewBaseTest):
         self._set_compression_type(self.src_cluster, "standard_bucket_1", self.compression_type)
         self._set_compression_type(self.src_cluster, "standard_bucket_2")
 
-        self.src_cluster.pause_all_replications()
+        self.pause_replications_and_wait_for_stop([self.src_cluster])
 
         gen_create = BlobGenerator('comprOne-', 'comprOne-', self._value_size, end=self._num_items)
         self.src_cluster.load_all_buckets_from_generator(kv_gen=gen_create)
@@ -459,8 +459,7 @@ class compression(XDCRNewBaseTest):
         self._set_compression_type(self.dest_cluster, "standard_bucket_1", self.compression_type)
         self._set_compression_type(self.dest_cluster, "standard_bucket_2")
 
-        self.src_cluster.pause_all_replications()
-        self.dest_cluster.pause_all_replications()
+        self.pause_replications_and_wait_for_stop([self.src_cluster, self.dest_cluster])
 
         gen_create = BlobGenerator('comprOne-', 'comprOne-', self._value_size, end=self._num_items)
         self.src_cluster.load_all_buckets_from_generator(kv_gen=gen_create)
@@ -517,7 +516,7 @@ class compression(XDCRNewBaseTest):
         src_conn.set_xdcr_param('standard_bucket_2', 'standard_bucket_2', 'optimisticReplicationThreshold',
                                 self._optimistic_threshold)
 
-        self.src_cluster.pause_all_replications()
+        self.pause_replications_and_wait_for_stop([self.src_cluster])
 
         gen_create = BlobGenerator('comprOne-', 'comprOne-', self._value_size, end=self._num_items)
         self.src_cluster.load_all_buckets_from_generator(kv_gen=gen_create)
@@ -555,7 +554,7 @@ class compression(XDCRNewBaseTest):
         src_conn.set_xdcr_param('standard_bucket_2', 'standard_bucket_2', 'sourceNozzlePerNode', source_nozzle)
         src_conn.set_xdcr_param('standard_bucket_2', 'standard_bucket_2', 'targetNozzlePerNode', target_nozzle)
 
-        self.src_cluster.pause_all_replications()
+        self.pause_replications_and_wait_for_stop([self.src_cluster])
 
         gen_create = BlobGenerator('comprOne-', 'comprOne-', self._value_size, end=self._num_items)
         self.src_cluster.load_all_buckets_from_generator(kv_gen=gen_create)
@@ -586,7 +585,7 @@ class compression(XDCRNewBaseTest):
         self._set_compression_type(self.src_cluster, "standard_bucket_1", self.compression_type)
         self._set_compression_type(self.src_cluster, "standard_bucket_2")
 
-        self.src_cluster.pause_all_replications()
+        self.pause_replications_and_wait_for_stop([self.src_cluster])
 
         gen_create = BlobGenerator('comprOne-', 'comprOne-', self._value_size, end=self._num_items)
         self.src_cluster.load_all_buckets_from_generator(kv_gen=gen_create)
@@ -607,7 +606,7 @@ class compression(XDCRNewBaseTest):
         self._set_compression_type(self.src_cluster, "standard_bucket_1", self.compression_type)
         self._set_compression_type(self.src_cluster, "standard_bucket_2")
 
-        self.src_cluster.pause_all_replications()
+        self.pause_replications_and_wait_for_stop([self.src_cluster])
 
         gen_create = BlobGenerator('comprOne-', 'comprOne-', self._value_size, end=self._num_items)
         self.src_cluster.load_all_buckets_from_generator(kv_gen=gen_create)
@@ -632,7 +631,7 @@ class compression(XDCRNewBaseTest):
         self._set_compression_type(self.src_cluster, "standard_bucket_1", self.compression_type)
         self._set_compression_type(self.src_cluster, "standard_bucket_2")
 
-        self.src_cluster.pause_all_replications()
+        self.pause_replications_and_wait_for_stop([self.src_cluster])
 
         gen_create = BlobGenerator('comprOne-', 'comprOne-', self._value_size, end=self._num_items)
         self.src_cluster.load_all_buckets_from_generator(kv_gen=gen_create)
@@ -657,7 +656,7 @@ class compression(XDCRNewBaseTest):
         self._set_compression_type(self.src_cluster, "standard_bucket_1", self.compression_type)
         self._set_compression_type(self.src_cluster, "standard_bucket_2")
 
-        self.src_cluster.pause_all_replications()
+        self.pause_replications_and_wait_for_stop([self.src_cluster])
 
         gen_create = BlobGenerator('comprOne-', 'comprOne-', self._value_size, end=self._num_items)
         self.src_cluster.load_all_buckets_from_generator(kv_gen=gen_create)
@@ -781,7 +780,7 @@ class compression(XDCRNewBaseTest):
         self.sleep(60)
         self._set_compression_type(self.src_cluster, "default", self.compression_type)
 
-        self.src_cluster.pause_all_replications()
+        self.pause_replications_and_wait_for_stop([self.src_cluster])
 
         gen_create = BlobGenerator('comprOne-', 'comprOne-', self._value_size, end=self._num_items)
         self.src_cluster.load_all_buckets_from_generator(kv_gen=gen_create)
@@ -809,7 +808,7 @@ class compression(XDCRNewBaseTest):
         self.sleep(60)
         self._set_compression_type(self.src_cluster, "default", self.compression_type)
 
-        self.src_cluster.pause_all_replications()
+        self.pause_replications_and_wait_for_stop([self.src_cluster])
 
         gen_create = BlobGenerator('comprOne-', 'comprOne-', self._value_size, end=self._num_items)
         self.src_cluster.load_all_buckets_from_generator(kv_gen=gen_create)
