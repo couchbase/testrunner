@@ -1607,7 +1607,10 @@ class EventingRecovery(EventingBaseTest):
         self.kill_consumer(eventing_node)
         self.sleep(10)
         self.wait_for_handler_state(body['appname'], "deployed")
-        self.verify_doc_count_collections("default.scope0.collection1", 1)
+        if self.use_single_bucket and hasattr(self, 'default_bucket_name'):
+            self.verify_doc_count_collections("default.scope0.collection1", 1)
+        else:
+            self.verify_doc_count_collections("dst_bucket._default._default", 1)
         self.undeploy_and_delete_function(body)
 
     #MB-66217 

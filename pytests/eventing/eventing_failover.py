@@ -598,13 +598,11 @@ class EventingFailover(EventingBaseTest):
         # fail over the eventing node
         fail_over_task = self.cluster.async_failover([self.master], failover_nodes=[eventing_server[1]], graceful=False)
         fail_over_task.result()
-        try:
-            self.cluster.rebalance(self.servers[:self.nodes_init], [], [eventing_server[1]])
-            self.fail("Rebalance operation succeed even when failover is running")
-        except Exception as e:
-            self.log.info(str(e))
-            if "Rebalance failed. See logs for detailed reason. You can try again." not in str(e):
-                self.fail("Error missmatch {}".format(e))
+        if self.check_eventing_rebalance():
+            self.fail("Eventing still reports a rebalance in progress after the failover completed")
+        rebalance_status = self.cluster.rebalance(self.servers[:self.nodes_init], [], [eventing_server[1]])
+        if not rebalance_status:
+            self.fail("Rebalance out of the failed over eventing node did not succeed")
         task.result()
         if self.non_default_collection:
             self.verify_doc_count_collections("src_bucket.src_bucket.src_bucket", self.docs_per_day * self.num_docs,

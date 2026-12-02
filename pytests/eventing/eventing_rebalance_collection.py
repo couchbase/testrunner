@@ -331,11 +331,12 @@ class EventingRebalanceCollection(EventingBaseTest):
                                      wait_for_loading=False)
         self.load_data_to_collection(self.docs_per_day * self.num_docs, "src_bucket.scope_1.coll_1", is_delete=True,
                                      wait_for_loading=False)
-        # Get all eventing nodes
+        # Get all kv nodes, excluding the master
         nodes_out_list = self.get_nodes_from_services_map(service_type="kv", get_all_nodes=True)
-        # Remove 2 eventing nodes
+        nodes_out_list = [node for node in nodes_out_list if node.ip != self.master.ip]
+        # Remove 2 kv nodes
         to_remove_nodes = nodes_out_list[0:2]
-        # rebalance out 2 eventing nodes
+        # rebalance out 2 kv nodes
         rebalance1 = self.cluster.async_rebalance(self.servers[:self.nodes_init + 2], [], to_remove_nodes)
         reached1 = RestHelper(self.rest).rebalance_reached(retry_count=150)
         self.assertTrue(reached1, "rebalance failed, stuck or did not complete")
