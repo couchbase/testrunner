@@ -2002,6 +2002,104 @@ class BhiveVectorIndex(BaseSecondaryIndexingTests):
         finally:
             self.drop_all_indexes()
 
+    def test_bhive_inline_filter_large_in_list_scan_time(self):
+        """
+        For a BHIVE scan whose predicate is evaluated as an inline filter, an IN list of 16 or more
+        constants must be hashed on the indexer. Before the fix the list was checked linearly for every
+        candidate row, so the indexer scan time grew with the size of the list.
+
+        Steps:
+        1. Load 200k siftBigANN docs, create a Hyperscale index with INCLUDE (id)
+        2. For a small (20) and a large IN list, EXPLAIN the query: the predicate must be an inline filter
+           on IndexScan3 and ORDER/LIMIT must be pushed to the indexer
+        3. Run each query a few times and measure the indexer scan time per request from the index stats
+        4. The matching values are last in the list and match every row, so a linear IN walks the whole
+           list for every row. Both lists must return the same rows and the large list must not be
+           slower than the small one by more than a constant factor
+        """
+        num_docs = self.input.param("num_docs", 200000)
+        limit = self.input.param("limit", 5)
+        nprobes = self.input.param("nprobes", 50)
+        runs = self.input.param("runs", 3)
+        small_list_size = 20  # just above the indexer hash threshold of 16
+        large_list_size = self.input.param("large_list_size", 20000)
+        similarity = "L2_SQUARED"
+        index_name = "idx_bhive_inline_in_list"
+        query_node = self.get_nodes_from_services_map(service_type="n1ql", get_all_nodes=False)
+        index_node = self.get_nodes_from_services_map(service_type="index", get_all_nodes=False)
+
+        buckets = self._create_test_buckets(num_buckets=1)
+        for bucket in buckets:
+            self.prepare_collection_for_indexing(bucket_name=bucket, num_scopes=1, num_collections=1,
+                                                 num_of_docs_per_collection=num_docs,
+                                                 json_template=self.json_template, load_default_coll=False)
+        namespace = self.namespaces[0]
+        keyspace = ".".join(f"`{part}`" for part in namespace.split(':')[-1].split('.'))
+
+        try:
+            self.run_cbq_query(
+                query=f"CREATE VECTOR INDEX {index_name} ON {keyspace}(embedding VECTOR) INCLUDE (id) "
+                      f"WITH {{'dimension': 128, 'similarity': '{similarity}', 'description': 'IVF,SQ8'}}",
+                server=query_node)
+            self.wait_until_indexes_online()
+            self.item_count_related_validations()
+
+            # Fetch one embedding up front and inline it, as a non-constant vector may be rejected
+            # (needs a primary index, dropped right after so it cannot influence the ANN plans)
+            self.run_cbq_query(query=f"CREATE PRIMARY INDEX pri_tmp ON {keyspace}", server=query_node)
+            self.wait_until_indexes_online()
+            res = self.run_cbq_query(query=f"SELECT RAW x.embedding FROM {keyspace} x LIMIT 1", server=query_node)
+            query_vector = res["results"][0]
+            self.run_cbq_query(query=f"DROP INDEX pri_tmp ON {keyspace}", server=query_node)
+
+            scan_ms_per_request = {}
+            returned_ids = {}
+            for list_size in (small_list_size, large_list_size):
+                # id % 10 always lies in 0..9, which are the last 10 list values, so every row matches and a
+                # linear IN walks the whole list for every row. The expression has no usable include span,
+                # so the indexer evaluates it as the inline filter for every candidate
+                in_list = ",".join(str(v) for v in list(range(10, 10 + list_size - 10)) + list(range(10)))
+                query = (f"SELECT RAW d.id FROM {keyspace} d USE INDEX ({index_name} USING GSI) "
+                         f"WHERE IFMISSINGORNULL(d.id, -1) % 10 IN [{in_list}] "
+                         f"ORDER BY APPROX_VECTOR_DISTANCE(d.embedding, {query_vector}, '{similarity}', {nprobes}) "
+                         f"LIMIT {limit}")
+                explain = self.run_cbq_query(query=f"EXPLAIN {query}", server=query_node)
+                plan = explain["results"][0]["plan"]
+                scans = self._find_plan_nodes(plan, "IndexScan3", [])
+                self.assertEqual(len(scans), 1, f"Expected one IndexScan3 for list size {list_size}, plan: {plan}")
+                self.assertTrue(scans[0].get("filter"), f"Expected the predicate as an inline filter for list size {list_size}, scan: {scans[0]}")
+                self.assertTrue(scans[0].get("index_order") and str(scans[0].get("limit")) == str(limit),
+                                f"Expected ORDER/LIMIT pushed to the indexer for list size {list_size}, scan: {scans[0]}")
+
+                returned_ids[list_size] = self.run_cbq_query(query=query, server=query_node)["results"]  # warm up
+                self.assertEqual(len(returned_ids[list_size]), limit, f"Expected {limit} rows for list size {list_size}, got {returned_ids[list_size]}")
+                before = RestConnection(index_node).get_all_index_stats()
+                for _ in range(runs):
+                    self.run_cbq_query(query=query, server=query_node)
+                after = RestConnection(index_node).get_all_index_stats()
+                requests = 0
+                duration_ns = 0
+                for stat, stat_value in after.items():
+                    if f":{index_name}:" in stat:
+                        if stat.endswith(":num_requests"):
+                            requests += stat_value - before.get(stat, 0)
+                        elif stat.endswith(":total_scan_duration"):
+                            duration_ns += stat_value - before.get(stat, 0)
+                self.assertTrue(requests > 0, f"Expected {index_name} to serve scan requests for list size {list_size}, got {requests}")
+                scan_ms_per_request[list_size] = duration_ns / requests / 1e6
+                self.log.info(f"IN list size {list_size}: indexer scan {scan_ms_per_request[list_size]:.1f} ms/request over {requests} requests")
+
+            self.assertEqual(returned_ids[small_list_size], returned_ids[large_list_size],
+                             "Both lists match every row, so the results must be identical")
+            small_ms = scan_ms_per_request[small_list_size]
+            large_ms = scan_ms_per_request[large_list_size]
+            # A hashed lookup keeps the scan time flat, a linear scan is tens of times slower for a list this size
+            self.assertTrue(large_ms <= 5 * small_ms + 50,
+                            f"Indexer scan time grows with the IN list size: {small_list_size} elements {small_ms:.1f} ms/request, "
+                            f"{large_list_size} elements {large_ms:.1f} ms/request. The IN-list hash is not used for the inline filter")
+        finally:
+            self.drop_all_indexes()
+
     @staticmethod
     def _find_plan_nodes(node, operator, found):
         """Collects every plan node whose #operator equals `operator`"""
