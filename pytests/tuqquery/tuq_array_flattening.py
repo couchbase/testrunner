@@ -739,14 +739,97 @@ class QueryArrayFlatteningTests(QueryTests):
     def test_flatten_multiple_any(self):
         self.run_cbq_query(query='UPSERT INTO default VALUES("doc2", {"contacts":[{"type":"mobile", "phone":"123-45-6789"},'
                                  '{"type":"email","id":"abc@gmail.com"}]});')
+        # MB-75771 negative control: has the same mobile+phone element as doc2, but its email
+        # element does not match -- this AND of two ANY clauses must still exclude it.
+        self.run_cbq_query(query='UPSERT INTO default VALUES("doc3", {"contacts":[{"type":"mobile", "phone":"123-45-6789"},'
+                                 '{"type":"email","id":"other@gmail.com"}]});')
         self.run_cbq_query(query='CREATE INDEX flatten1 ON default(DISTINCT ARRAY FLATTEN_KEYS(v1.type,v1.phone) FOR v1 IN contacts END);')
-        actual_results = self.run_cbq_query('SELECT META(d).id FROM default AS d WHERE ANY v1 IN contacts '
-                                            'SATISFIES v1.type ="mobile" AND v1.phone = "123-45-6789" END '
-                                            'AND ANY v2 IN contacts SATISFIES v2.type ="email" AND v2.id = "abc@gmail.com" END;')
+        statement = ('SELECT META(d).id FROM default AS d WHERE ANY v1 IN contacts '
+                    'SATISFIES v1.type ="mobile" AND v1.phone = "123-45-6789" END '
+                    'AND ANY v2 IN contacts SATISFIES v2.type ="email" AND v2.id = "abc@gmail.com" END;')
+        self._flatten_assert_fetched(statement)
+        actual_results = self.run_cbq_query(statement)
         expected_results = [{"id": "doc2"}]
         diffs = DeepDiff(actual_results['results'], expected_results)
         if diffs:
             self.assertTrue(False, diffs)
+
+        # MB-75771: NOT ANY on the same array, ANDed with an ANY. doc4 matches the mobile+phone
+        # ANY but also carries a fax element, so NOT ANY type="fax" must exclude it; doc2 and doc3
+        # (no fax element) must both still match.
+        self.run_cbq_query(query='UPSERT INTO default VALUES("doc4", {"contacts":[{"type":"mobile", "phone":"123-45-6789"},'
+                                 '{"type":"fax","phone":"555-00-0000"}]});')
+        not_any_statement = (
+            'SELECT RAW META(d).id FROM default AS d WHERE ANY v1 IN contacts '
+            'SATISFIES v1.type ="mobile" AND v1.phone = "123-45-6789" END '
+            'AND NOT ANY v3 IN contacts SATISFIES v3.type = "fax" END '
+            'ORDER BY META(d).id;')
+        self._flatten_assert_fetched(not_any_statement)
+        not_any_results = self.run_cbq_query(not_any_statement)
+        self.assertEqual(not_any_results['results'], ["doc2", "doc3"],
+                         "MB-75771: wrong rows for ANY ... AND NOT ANY ... on contacts: %s"
+                         % not_any_results['results'])
+
+    def _flatten_mb75771_load(self):
+        """The ticket's own 4-doc repro: o1/o4 need one ANY satisfied by one array element and a
+        second ANY satisfied by a different element of the same array; o2/o3 have only one
+        element, so a single element always decides every ANY on their own."""
+        for key, items in (
+            ("mb75771_o1", [{"sku": "A1", "qty": 1}, {"sku": "B1", "qty": 5}]),
+            ("mb75771_o2", [{"sku": "A1", "qty": 3}]),
+            ("mb75771_o3", [{"sku": "B1", "qty": 3}]),
+            ("mb75771_o4", [{"sku": "A1", "qty": 5}, {"sku": "B1", "qty": 1}]),
+        ):
+            self.run_cbq_query(query='UPSERT INTO default VALUES("{0}", {{"items": {1}}});'
+                               .format(key, items).replace("'", '"'))
+        self.run_cbq_query(
+            query='CREATE INDEX ix_mb75771_flat ON default'
+                  '(ALL ARRAY FLATTEN_KEYS(i.sku, i.qty) FOR i IN items END) '
+                  'WHERE META().id LIKE "mb75771_%";')
+
+    def _flatten_assert_fetched(self, statement):
+        """Per the MB-75771 fix: ANY ... AND ANY ... on the same FLATTEN_KEYS array, and
+        ANY ... AND NOT ANY ..., are not element-safe, so the fix makes them non-covering on
+        purpose -- a real Fetch, filtered against the whole document -- instead of trusting the
+        (unsafe, per-element) implicit cover. Confirms the fix actually engaged that safe path,
+        rather than the query coincidentally still being correct some other way."""
+        plan = self.run_cbq_query(query='EXPLAIN ' + statement)['results'][0]
+        self.assertIn('"#operator": "Fetch"', str(plan).replace("'", '"'),
+                      "MB-75771: expected this query to be fetched (not element-safe for implicit "
+                      "cover), got: %s" % plan)
+
+    def test_flatten_bug_mb75771_any_and_any_same_array(self):
+        """MB-75771: two ANDed ANY clauses on the same FLATTEN_KEYS array, each satisfiable by a
+        different element, must both be checked against the whole array, not collapsed onto the
+        single element a covered scan happens to be holding. Exact repro from the ticket."""
+        self._flatten_mb75771_load()
+        statement = ('SELECT RAW META(o).id FROM default AS o '
+                     'WHERE META(o).id LIKE "mb75771_%" '
+                     'AND ANY i IN o.items SATISFIES i.sku = "A1" END '
+                     'AND ANY i IN o.items SATISFIES i.qty > 2 END '
+                     'ORDER BY META(o).id;')
+        self._flatten_assert_fetched(statement)
+        actual = self.run_cbq_query(query=statement)
+        self.assertEqual(actual['results'], ["mb75771_o1", "mb75771_o2", "mb75771_o4"],
+                         "MB-75771: wrong rows for ANY ... AND ANY ... on the same array: %s"
+                         % actual['results'])
+
+    def test_flatten_bug_mb75771_any_and_not_any_same_array(self):
+        """MB-75771: NOT ANY on a FLATTEN_KEYS array, ANDed with another ANY on the same array,
+        must negate the existential check over the whole array, not one element. Exact repro
+        from the ticket."""
+        self._flatten_mb75771_load()
+        statement = ('SELECT RAW META(o).id FROM default AS o '
+                     'WHERE META(o).id LIKE "mb75771_%" '
+                     'AND ANY i IN o.items SATISFIES i.sku = "A1" END '
+                     'AND NOT ANY i IN o.items SATISFIES i.qty < 2 END '
+                     'ORDER BY META(o).id;')
+        self._flatten_assert_fetched(statement)
+        actual = self.run_cbq_query(query=statement)
+        self.assertEqual(actual['results'], ["mb75771_o2"],
+                         "MB-75771: wrong rows for ANY ... AND NOT ANY ... on the same array: %s"
+                         % actual['results'])
+
     ##############################################################################################
     #
     #   Query Context
