@@ -93,10 +93,14 @@ class GSIEncryptionHelpers:
         """
         shell = RemoteMachineShellConnection(node, verbose=False)
         os_type = shell.extract_remote_info().type.lower()
+        nonroot = shell.nonroot
+        nr_home_path = shell.nr_home_path
         shell.disconnect()
-        
+
         if os_type == 'windows':
             return WIN_COUCHBASE_LOGS_PATH
+        if nonroot:
+            return nr_home_path + LINUX_COUCHBASE_LOGS_PATH.lstrip('/')
         return LINUX_COUCHBASE_LOGS_PATH
 
     @staticmethod

@@ -161,6 +161,8 @@ class QueryTests(BaseTestCase):
         else:
             type = ""
         self.path = testconstants.LINUX_COUCHBASE_BIN_PATH
+        if self.nonroot:
+            self.path = testconstants.LINUX_NONROOT_CB_BIN_PATH
         self.array_indexing = self.input.param("array_indexing", False)
         self.load_sample = self.input.param("load_sample", False)
         self.gens_load = self.gen_docs(self.docs_per_day)
