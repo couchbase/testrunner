@@ -2772,20 +2772,25 @@ class QueryCbseTests(QueryTests):
         a node restarted, the query service kept using its old connections to memcached
         (12008 "connection timed out" / "i/o timeout" for hours, until cbq-engine was
         restarted) and could fail to get the collections manifest ("Failed to get
-        collection ID for scan"). memcached is killed, couchbase-server restarted, and the
+        collection ID for scan"). memcached is killed, couchbase-server restarted, the
         node gracefully failed over and added back with delta recovery (as for patching),
+        and (MB-75647) memcached is SIGSTOPped so its sockets stay open but unresponsive
+        -- a half-dead peer, the case MB-73071's adaptive keepalive and MB-75647's fix to
+        how it is applied both exist to detect, unlike a kill the OS reports at once --
         on each data node in turn. Throughout each one, a background workload (fetches
         and collection scans) runs on every query node that stays up and
         must give exact results; only error 12008 is allowed, and queries must recover by
         themselves within recovery_timeout. Then fetches, collection scans, writes and a
         new collection give exact results on every query node, the reads keep their
         index and the same plan on every node; cbq-engine is not
-        restarted by a memcached kill (only on that node by a restart or failover)."""
+        restarted by a memcached kill or pause (only on that node by a restart or
+        failover)."""
         rng, seed = self.seeded_rng("MB-72084")
         scope = 's_conn'
         timeout = int(self.input.param("recovery_timeout", 120))
         disturbances = self.input.param(
-            "kv_disturbances", "memcached_kill,server_restart,failover_delta").split(',')
+            "kv_disturbances",
+            "memcached_kill,server_restart,failover_delta,memcached_pause").split(',')
         try:
             ks, docs = self._conn_setup(rng, scope)
             run_round = self._kv_workload(seed, ks['conn_docs'], docs, ks['conn_writes'])
@@ -2799,10 +2804,11 @@ class QueryCbseTests(QueryTests):
                     label = "{} on {}".format(disturbance, kv_node.ip)
                     pids = self.cbq_pids()
                     # The workload runs on the query nodes that stay up: a memcached kill
-                    # leaves every query service up, a restart or failover not the one on
-                    # kv_node.
+                    # or pause leaves every query service up, a restart or failover not
+                    # the one on kv_node.
                     stays_up = [n for n in self.get_query_nodes()
-                                if disturbance == 'memcached_kill' or n.ip != kv_node.ip]
+                                if disturbance in ('memcached_kill', 'memcached_pause')
+                                or n.ip != kv_node.ip]
                     if disturbance == 'memcached_kill':
                         def action(node=kv_node, label=label):
                             self.kill_server_memcached(node)
@@ -2813,6 +2819,8 @@ class QueryCbseTests(QueryTests):
                         action = functools.partial(self.restart_couchbase_server, kv_node)
                     elif disturbance == 'failover_delta':
                         action = functools.partial(self.failover_and_recover, kv_node)
+                    elif disturbance == 'memcached_pause':
+                        action = functools.partial(self.pause_memcached_half_dead, kv_node)
                     else:
                         self.fail("Unknown kv_disturbances entry: {}".format(disturbance))
                     self.run_query_workload(

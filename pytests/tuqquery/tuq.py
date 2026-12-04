@@ -1771,6 +1771,20 @@ class QueryTests(BaseTestCase):
         self.wait_cluster_healthy("restarting couchbase-server on {}".format(node.ip))
         self.log.info("couchbase-server on %s restarted", node.ip)
 
+    def pause_memcached_half_dead(self, node, timesleep=35):
+        """MB-75647: SIGSTOPs memcached on node -- the process and its sockets stay open,
+        with no FIN/RST, unlike a kill (which the OS reports immediately) -- for
+        timesleep seconds, then SIGCONTs it. timesleep must clear the 30s
+        ConnCloserInterval so a connection the query service holds parked against this
+        node during the pause crosses the fix's relax/tighten boundary rather than only
+        exercising the always-active in-use path. Returns once memcached answers again."""
+        shell = RemoteMachineShellConnection(node)
+        try:
+            shell.pause_memcached(timesleep=timesleep)
+            shell.unpause_memcached()
+        finally:
+            shell.disconnect()
+
     def cbq_pids(self):
         return {n.ip: self._cbq_engine_pid(n) for n in self.get_query_nodes()}
 
