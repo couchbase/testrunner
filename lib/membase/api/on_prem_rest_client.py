@@ -1816,7 +1816,10 @@ class RestConnection(object):
     # can't add the node to itself ( TODO )
     # server already added
     # returns otpNode
-    def add_node(self, user='', password='', remoteIp='', port='8091', zone_name='', services=None):
+    # client_cert_auth=True adds clientCertAuth=true to the request, ns_server's
+    # client-certificate join path; the default sends the request unchanged.
+    def add_node(self, user='', password='', remoteIp='', port='8091', zone_name='', services=None,
+                 client_cert_auth=False):
         otpNode = None
 
         protocol = "http"
@@ -1854,6 +1857,8 @@ class RestConnection(object):
                                    'user': user,
                                    'password': password,
                                    'services': services})
+        if client_cert_auth:
+            params += '&' + urllib.parse.urlencode({'clientCertAuth': 'true'})
         if self.monitorRebalance():
             status, content, header = self._http_request(api, 'POST', params)
             if status:
@@ -7854,13 +7859,18 @@ class RestConnection(object):
         status, content, header = self._http_request(api, 'POST', params=params)
         return status, content
 
-    def set_internal_password_rotation_interval(self, rotation_interval=1800000):
+    def set_internal_password_rotation_interval(self, rotation_interval=1800000,
+                                                 raise_on_error=True):
+        """With raise_on_error=False a refused value is not raised: returns
+        (status, content, header), header['status'] being the HTTP code."""
         api = self.baseUrl + "settings/security"
         payload = {
             'intCredsRotationInterval': rotation_interval
         }
         params = urllib.parse.urlencode(payload)
         status, content, header = self._http_request(api, 'POST', params)
+        if not raise_on_error:
+            return status, content, header
         if not status:
             raise Exception("Failed to set internal password rotation interval: {}".format(content))
 

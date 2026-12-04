@@ -282,13 +282,15 @@ class CRLUtils:
     @staticmethod
     def perform_mtls_handshake(host, port, client_cert_path, client_key_path,
                                 ca_cert_path=None, path="/whoami", timeout=30,
-                                auth=None):
+                                auth=None, method="GET", data=None,
+                                headers=None, session=None):
         """
         Perform a real mTLS handshake using plain `requests` with a client cert.
 
         Args:
             host/port: target node, e.g. "18091" for the TLS mgmt port
-            client_cert_path/client_key_path: filesystem paths to PEM files
+            client_cert_path/client_key_path: filesystem paths to PEM files.
+                client_cert_path=None sends no client certificate at all.
             ca_cert_path: filesystem path to the CA cert PEM to verify the
                 SERVER against. Pass None to skip server verification, which is
                 required when the node still presents its own out-of-the-box
@@ -300,6 +302,12 @@ class CRLUtils:
                 ALONE -- a request carrying an Authorization header is
                 authenticated by password, so passing auth here would mask
                 whether the certificate itself established any identity.
+            method/data/headers: passed to `requests.request` unchanged.
+            session: optional `requests.Session` to send through instead,
+                with the same arguments, so that several calls share its
+                connection pool (and its cookies). The caller closes it. None
+                (the default) sends through `requests.request`, which makes
+                and closes a session per call.
 
         Returns:
             requests.Response on a successful handshake, or raises
@@ -309,10 +317,14 @@ class CRLUtils:
             HTTP status code — see CRL_INFO.md).
         """
         url = "https://{0}:{1}{2}".format(host, port, path)
-        return requests.get(
-            url, cert=(client_cert_path, client_key_path),
+        cert = None
+        if client_cert_path is not None:
+            cert = (client_cert_path, client_key_path)
+        send = requests.request if session is None else session.request
+        return send(
+            method, url, cert=cert,
             verify=ca_cert_path if ca_cert_path else False,
-            timeout=timeout, auth=auth,
+            timeout=timeout, auth=auth, data=data, headers=headers,
         )
 
     @classmethod

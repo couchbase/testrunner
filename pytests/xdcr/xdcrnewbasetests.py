@@ -3106,9 +3106,11 @@ class CouchbaseCluster:
         task = self.__async_rebalance_out(num_nodes=num_nodes)
         task.result()
 
-    def async_rebalance_in(self, num_nodes=1):
+    def async_rebalance_in(self, num_nodes=1, services=None):
         """Rebalance-in nodes into Cluster asynchronously
         @param num_nodes: number of nodes to rebalance-in to cluster.
+        @param services: one comma-separated service string per node, e.g.
+                         ["kv"]; None lets ns_server pick its default (kv).
         """
         raise_if(
             len(FloatingServers._serverlist) + len(self.__reserved_nodes) < num_nodes,
@@ -3126,7 +3128,8 @@ class CouchbaseCluster:
         self.__log.info(
             "Starting rebalance-in nodes:{0} at {1} cluster {2}".format(
                 to_add_node, self.__name, self.__master_node.ip))
-        task = self.__clusterop.async_rebalance(self.__nodes, to_add_node, [])
+        task = self.__clusterop.async_rebalance(self.__nodes, to_add_node, [],
+                                                services=services)
         self.__nodes.extend(to_add_node)
         return task
 
@@ -3178,9 +3181,10 @@ class CouchbaseCluster:
         task.result()
         return to_add_node
 
-    def __async_swap_rebalance(self, master=False):
+    def __async_swap_rebalance(self, master=False, services=None):
         """Swap-rebalance nodes on Cluster
         @param master: True if swap-rebalance master node else False.
+        @param services: as for async_rebalance_in, for the added node.
         """
         if master:
             to_remove_node = [self.__master_node]
@@ -3199,7 +3203,8 @@ class CouchbaseCluster:
         task = self.__clusterop.async_rebalance(
             self.__nodes,
             to_add_node,
-            to_remove_node)
+            to_remove_node,
+            services=services)
 
         [self.__nodes.remove(node) for node in to_remove_node]
         self.__nodes.extend(to_add_node)
@@ -3212,8 +3217,8 @@ class CouchbaseCluster:
     def async_swap_rebalance_master(self):
         return self.__async_swap_rebalance(master=True)
 
-    def async_swap_rebalance(self):
-        return self.__async_swap_rebalance()
+    def async_swap_rebalance(self, services=None):
+        return self.__async_swap_rebalance(services=services)
 
     def swap_rebalance_master(self):
         """Swap rebalance master node.
@@ -3227,18 +3232,22 @@ class CouchbaseCluster:
         task = self.__async_swap_rebalance()
         task.result()
 
-    def __async_failover(self, master=False, num_nodes=1, graceful=False):
+    def __async_failover(self, master=False, num_nodes=1, graceful=False,
+                         nodes=None):
         """Failover nodes from Cluster
         @param master: True if failover master node only.
         @param num_nodes: number of nodes to rebalance-out from cluster.
         @param graceful: True if graceful failover else False.
+        @param nodes: the nodes to fail over, in place of master/num_nodes.
         """
         raise_if(
             len(self.__nodes) <= 1,
             XDCRException(
                 "More than 1 node required in cluster to perform failover")
         )
-        if master:
+        if nodes is not None:
+            self.__fail_over_nodes = list(nodes)
+        elif master:
             self.__fail_over_nodes = [self.__master_node]
         else:
             self.__fail_over_nodes = self.__nodes[-num_nodes:]
@@ -3276,16 +3285,19 @@ class CouchbaseCluster:
         self.__master_node = self.__nodes[0]
 
     def failover_and_rebalance_nodes(self, num_nodes=1, graceful=False,
-                                     rebalance=True):
-        """ Failover non-master nodes
+                                     rebalance=True, nodes=None):
+        """ Failover the last num_nodes nodes, or the given nodes
         @param num_nodes: number of nodes to failover.
         @param graceful: True if graceful failover else False
         @param rebalance: True if do rebalance operation after failover.
+        @param nodes: the nodes to fail over in place of the last
+            num_nodes; whatever they are, the master node included.
         """
         task = self.__async_failover(
             master=False,
             num_nodes=num_nodes,
-            graceful=graceful)
+            graceful=graceful,
+            nodes=nodes)
         task.result()
         if graceful:
             time.sleep(60)
@@ -3299,10 +3311,14 @@ class CouchbaseCluster:
         [self.__nodes.remove(node) for node in self.__fail_over_nodes]
         self.__fail_over_nodes = []
 
-    def add_back_node(self, recovery_type=None):
+    def add_back_node(self, recovery_type=None, nodes=None):
         """add-back failed-over node to the cluster.
             @param recovery_type: delta/full
+            @param nodes: nodes ns_server failed over by itself
+                (auto-failover), in place of the ones this object failed over.
         """
+        if nodes is not None:
+            self.__fail_over_nodes = list(nodes)
         raise_if(
             len(self.__fail_over_nodes) < 1,
             XDCRException("No failover nodes available to add_back")

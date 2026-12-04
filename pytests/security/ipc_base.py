@@ -111,29 +111,34 @@ class IPCMixin(object):
 
     # ── The setting under test ───────────────────────────────────────────────
 
-    def get_ipc_setting(self):
+    def get_ipc_setting(self, rest=None):
         """
         Current value of internalIdentityPasswordCheckUnderMtls.
 
         Returns the server's own answer rather than a cached expectation: the
         default is version-derived, not written to config, so GET is the only
         honest source of truth for what the cluster is actually enforcing.
+
+        `rest` defaults to self.rest; pass another RestConnection to read a
+        different node or cluster.
         """
+        rest = rest or self.rest
         try:
-            return self.rest.get_internalSettings(self.IPC_SETTING)
+            return rest.get_internalSettings(self.IPC_SETTING)
         except KeyError:
             self.fail(
                 "/internalSettings has no '{0}' key — this build predates "
                 "MB-73874.".format(self.IPC_SETTING)
             )
 
-    def set_ipc_setting(self, enabled):
+    def set_ipc_setting(self, enabled, rest=None):
         """Enable/disable the check and confirm the cluster agrees it took."""
-        status = self.rest.set_internalSetting(self.IPC_SETTING, enabled)
+        rest = rest or self.rest
+        status = rest.set_internalSetting(self.IPC_SETTING, enabled)
         if not status:
             self.fail("POST /internalSettings {0}={1} failed".format(
                 self.IPC_SETTING, enabled))
-        actual = self.get_ipc_setting()
+        actual = self.get_ipc_setting(rest=rest)
         if actual != enabled:
             self.fail(
                 "Set {0}={1} but the cluster reports {2} — the setting did "
@@ -207,7 +212,8 @@ class IPCMixin(object):
     # ── mTLS probes ──────────────────────────────────────────────────────────
 
     def mtls_request(self, cert_path, key_path, path="/pools/default",
-                     server=None, port=None, auth=None, timeout=30):
+                     server=None, port=None, auth=None, timeout=30,
+                     method="GET", data=None, headers=None, session=None):
         """
         One HTTPS request presenting `cert_path`/`key_path`.
 
@@ -220,11 +226,15 @@ class IPCMixin(object):
         Server verification is skipped (ca_cert_path=None): these tests trust a
         CA for the CLIENT certificate only and leave the node presenting its own
         out-of-the-box certificate, which cannot be verified locally.
+
+        `session`: see CRLUtils.perform_mtls_handshake. None (the default)
+        sends each request on a connection of its own.
         """
         server = server or self.master
         return self.crl_utils.perform_mtls_handshake(
             server.ip, port or self.MGMT_SSL_PORT, cert_path, key_path,
             ca_cert_path=None, path=path, timeout=timeout, auth=auth,
+            method=method, data=data, headers=headers, session=session,
         )
 
     def whoami_via_mtls(self, cert_path, key_path, server=None, auth=None,
@@ -452,10 +462,12 @@ class IPCMixin(object):
 
     # ── Client cert auth ─────────────────────────────────────────────────────
 
-    def _enable_client_cert_auth(self, state="enable", prefixes=None):
+    def _enable_client_cert_auth(self, state="enable", prefixes=None,
+                                 rest=None):
         if prefixes is None:
             prefixes = [{"path": "subject.cn", "prefix": "", "delimiter": ""}]
-        status, content = self.rest.client_cert_auth(
+        rest = rest or self.rest
+        status, content = rest.client_cert_auth(
             state=state, prefixes=prefixes)
         if not status:
             self.fail("Failed to set clientCertAuth={0}: {1}".format(
@@ -485,18 +497,23 @@ class IPCMixin(object):
 
     # ── RBAC helpers ─────────────────────────────────────────────────────────
 
-    def _create_rbac_test_user(self, username, role, password="Couchbase@1234"):
+    def _create_rbac_test_user(self, username, role, password="Couchbase@1234",
+                               server=None):
+        """Create the builtin user on `server`'s cluster, self.master's by
+        default. Pass the same `server` to _cleanup_rbac_users."""
+        rest = RestConnection(server) if server else self.rest
         user = [{'id': username, 'password': password, 'name': 'Some Name'}]
-        RbacBase().create_user_source(user, 'builtin', self.master)
+        RbacBase().create_user_source(user, 'builtin', server or self.master)
         user_role_list = [{'id': username, 'name': 'Some Name', 'roles': role}]
-        RbacBase().add_user_role(user_role_list, self.rest, 'builtin')
+        RbacBase().add_user_role(user_role_list, rest, 'builtin')
         self._rbac_users.append(username)
         return username, password
 
-    def _cleanup_rbac_users(self):
+    def _cleanup_rbac_users(self, server=None):
+        rest = RestConnection(server) if server else self.rest
         for username in self._rbac_users:
             try:
-                self.rest.delete_builtin_user(username)
+                rest.delete_builtin_user(username)
             except Exception as exc:
                 self.log.warning("Failed to delete RBAC user {0}: {1}".format(
                     username, exc))

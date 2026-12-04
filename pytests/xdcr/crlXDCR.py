@@ -35,14 +35,17 @@ from membase.api.rest_client import RestConnection
 from security.crl_utils import CRLUtils, DIAGNOSTIC_OK_STATUSES
 from security.rbac_base import RbacBase
 from TestInput import TestInputSingleton
-from xdcr.crl_xdcr_utils import (delete_inbox_contents, goxdcr_log_count,
-                                 goxdcr_pid, install_ca_cert,
+from xdcr.crl_xdcr_utils import (CA_FILE, delete_inbox_contents,
+                                 goxdcr_log_count, goxdcr_pid,
+                                 install_ca_cert,
                                  install_internal_client_cert,
                                  wait_for_goxdcr_phrase)
 from xdcr.xdcrnewbasetests import OPS, XDCRNewBaseTest
 
 REVOCATION_PHRASE = "possible certificate revocation"
 INTERNAL_SAN_DOMAIN = "internal.couchbase.com"
+# Every internal client certificate's SAN: see `_issue_internal_cert`.
+INTERNAL_SAN = "internal@" + INTERNAL_SAN_DOMAIN
 
 # CN of the remote reference's own client cert (XDCRCRLRemoteTests). Fixed,
 # not derived, because a Couchbase user of the SAME name must exist on the
@@ -181,6 +184,11 @@ class XDCRCRLBase(XDCRNewBaseTest):
         fails for any reason -- a wrong `since` silently changes what every
         goxdcr-log assertion against this node sees, so a fallback must
         never be silent.
+
+        This is Erlang's clock, which on 8.5.0-1510 ran 30-57 ms ahead of
+        the OS clock that stamps goxdcr.log, memcached.log and the audit
+        log (ipcXDCR's SEC-5): a line logged within that much after this
+        read falls before it.
         """
         try:
             status, content = rest.diag_eval(
@@ -803,11 +811,17 @@ class XDCRCRLBase(XDCRNewBaseTest):
 
             self.assert_crl_baseline(cluster)
 
-    def assert_crl_baseline(self, cluster):
+    def assert_crl_baseline(self, cluster, client_cert_states=("hybrid",),
+                            encryption_levels=("all",)):
         """Assert `cluster` is actually running the CRL feature's
         prerequisite baseline: clusterEncryptionLevel=all and
         clientCertAuth=hybrid. If either can't be asserted, the suite is
         testing nothing regardless of how its own assertions read.
+
+        `client_cert_states` widens the accepted clientCertAuth states for
+        a suite that also runs at `mandatory` (ipcXDCR), and
+        `encryption_levels` the accepted clusterEncryptionLevel values for
+        one that also runs at `strict` (ipcXDCR's RT-7).
         """
         rest = RestConnection(cluster.get_master_node())
 
@@ -817,21 +831,28 @@ class XDCRCRLBase(XDCRNewBaseTest):
             status and isinstance(settings, dict),
             "could not read /settings/security on {0}: {1}".format(
                 cluster.get_name(), content))
-        self.assertEqual(
-            "all", settings.get("clusterEncryptionLevel"),
-            "clusterEncryptionLevel not 'all' on {0}: {1}".format(
+        self.assertIn(
+            settings.get("clusterEncryptionLevel"), encryption_levels,
+            "clusterEncryptionLevel not {0} on {1}: {2}".format(
+                " or ".join(repr(level) for level in encryption_levels),
                 cluster.get_name(), settings))
 
+        state = self.client_cert_state(cluster)
+        self.assertIn(
+            state, client_cert_states,
+            "clientCertAuth not one of {0} on {1}: {2!r}".format(
+                client_cert_states, cluster.get_name(), state))
+
+    def client_cert_state(self, cluster):
+        """clientCertAuth's `state` as `cluster`'s master reports it."""
+        rest = RestConnection(cluster.get_master_node())
         status, content, _ = rest.get_client_cert_auth()
         auth = self.crl.parse_content(content)
         self.assertTrue(
             status and isinstance(auth, dict),
             "could not read /settings/clientCertAuth on {0}: {1}".format(
                 cluster.get_name(), content))
-        self.assertEqual(
-            "hybrid", auth.get("state"),
-            "clientCertAuth not 'hybrid' on {0}: {1}".format(
-                cluster.get_name(), auth))
+        return auth.get("state")
 
     # ---- CRL number ------------------------------------------------------
 
@@ -852,8 +873,9 @@ class XDCRCRLBase(XDCRNewBaseTest):
     def _build_pki(self):
         """Two independent CAs, so local and remote revocation stay isolated.
 
-        Each node gets its OWN internal client cert, which is what lets a CRL
-        revoke exactly one node's identity instead of the whole cluster.
+        Each node gets its OWN internal client cert (its own serial; every
+        node shares the SAN), which is what lets a CRL revoke exactly one
+        node's certificate instead of the whole cluster's.
         """
         for name, cluster in (("ca1", self.src_cluster),
                               ("ca2", self.dest_cluster)):
@@ -861,20 +883,35 @@ class XDCRCRLBase(XDCRNewBaseTest):
             self.cas[name] = (ca_cert, ca_key)
             self._trust_ca(cluster, ca_cert)
             for node in cluster.get_nodes():
-                cn = "int-{0}".format(node.ip.replace(".", "-"))
-                cert, key, serial = self.crl.generate_leaf_cert(
-                    ca_cert, ca_key, cn,
-                    email_sans=["{0}@{1}".format(cn, INTERNAL_SAN_DOMAIN)])
-                self.assertTrue(
-                    install_internal_client_cert(
-                        node, self.crl.cert_to_pem(cert),
-                        self.crl.key_to_pem(key)),
-                    "failed to install/reload the internal client cert on "
-                    "{0}".format(node.ip))
-                self.internal_certs[node.ip] = (cert, key, serial)
+                self._issue_internal_cert(node, ca_cert, ca_key)
 
-    def _trust_ca(self, cluster, ca_cert):
-        """Make `cluster` trust `ca_cert`.
+    def _issue_internal_cert(self, node, ca_cert, ca_key, cn_suffix="",
+                             failure_message=None):
+        """Install on `node` an internal client cert of its own, signed by
+        `ca_cert`, and record it in `self.internal_certs`. The CN (plus
+        `cn_suffix`) and the serial are per node, so a CRL can revoke one
+        node's certificate. `failure_message` replaces the generic one when
+        the install or reload fails.
+
+        The SAN is the one ns_server's own generated certificate carries,
+        never a per-node one. With `int-<host>@internal.couchbase.com`
+        memcached refused every node-to-node connection ns_server made for
+        the replica streams ("Failed to map a user from the client provided
+        X.509 certificate"), so no replica was built and no rebalance
+        completed, while XDCR and p2p worked and nothing else noticed."""
+        cn = "int-{0}{1}".format(node.ip.replace(".", "-"), cn_suffix)
+        cert, key, serial = self.crl.generate_leaf_cert(
+            ca_cert, ca_key, cn, email_sans=[INTERNAL_SAN])
+        self.assertTrue(
+            install_internal_client_cert(
+                node, self.crl.cert_to_pem(cert), self.crl.key_to_pem(key)),
+            failure_message or "failed to install/reload the internal client "
+                               "cert on {0}".format(node.ip))
+        self.internal_certs[node.ip] = (cert, key, serial)
+
+    def _trust_ca(self, cluster, ca_cert, nodes=None, filename=None):
+        """Make `cluster` (or only `nodes`, e.g. a spare about to join it)
+        trust `ca_cert`.
 
         load_trusted_CAs() loads whatever .pem files are already in the node's
         inbox/CA directory -- it does not accept a certificate. So the CA has
@@ -883,10 +920,15 @@ class XDCRCRLBase(XDCRNewBaseTest):
         is signed by an untrusted CA and the whole suite dies in setUp with a
         TLS handshake error that reads exactly like a product defect.
         install_ca_cert does the write and the load together.
+
+        `filename`: the CA's file in inbox/CA, CA_FILE by default. A CA
+        trusted beside the cluster's own needs a name of its own, or it
+        replaces the cluster's CA file (see install_ca_cert).
         """
-        for node in cluster.get_nodes():
+        for node in nodes if nodes is not None else cluster.get_nodes():
             self.assertTrue(
-                install_ca_cert(node, self.crl.cert_to_pem(ca_cert)),
+                install_ca_cert(node, self.crl.cert_to_pem(ca_cert),
+                                filename=filename or CA_FILE),
                 "failed to install/trust the CA on {0}".format(node.ip))
 
     def ca_for(self, cluster):
@@ -961,7 +1003,8 @@ class XDCRCRLBase(XDCRNewBaseTest):
         """
         return self._since_by_node.get(server.ip, self._test_started_utc)
 
-    def count_new_goxdcr_lines(self, server, pattern):
+    def count_new_goxdcr_lines(self, server, pattern, exclude=None,
+                               log_name="goxdcr.log", until=None):
         """`goxdcr_log_count`, scoped to lines logged during THIS test ON
         THIS NODE.
 
@@ -969,17 +1012,72 @@ class XDCRCRLBase(XDCRNewBaseTest):
         count picks up residue left by earlier tests or manual probing --
         see `_read_node_started_utc`. Use this (not `goxdcr_log_count`
         directly) for any assertion that cares what THIS test caused.
+        `exclude`, `log_name`, `until`: see `goxdcr_log_count`.
         """
-        return goxdcr_log_count(server, pattern, since=self._since_for(server))
+        return goxdcr_log_count(server, pattern, since=self._since_for(server),
+                                exclude=exclude, log_name=log_name,
+                                until=until)
 
     def wait_for_new_goxdcr_phrase(self, server, pattern, timeout=180,
-                                   interval=10):
+                                   interval=10, at_least=1,
+                                   log_name="goxdcr.log"):
         """`wait_for_goxdcr_phrase`, scoped to lines logged during THIS
         test ON THIS NODE. See `count_new_goxdcr_lines`.
         """
         return wait_for_goxdcr_phrase(
             server, pattern, timeout=timeout, interval=interval,
-            since=self._since_for(server))
+            since=self._since_for(server), at_least=at_least,
+            log_name=log_name)
+
+    # ---- connection pre-check ---------------------------------------------
+
+    def run_connection_precheck(self, rest, done, **kwargs):
+        """Start a connection pre-check through `rest`'s node, with `kwargs`
+        for `RestConnection.start_connection_pre_check`, and return the
+        first payload with per-node results for which `done(payload)` is
+        true. Polls every 5 s for up to 300 s; fails with the last such
+        payload, naming `done`, when none comes. Both REST calls log the
+        username and password they are given.
+
+        The pre-check is asynchronous. On 8.5.0-1077 the payload's own
+        `done` field never flipped to True at all: measured across 18 polls
+        of one task, 12 returned `done: False` WITH complete per-node
+        results and 7 returned `done: False` with `result: None` -- the
+        payload oscillated rather than converging. On 8.5.0-1510 `done`
+        does flip to True with the full result. Either way this polls for a
+        payload that HAS results, never reading that field and never
+        re-reading after deciding to assert (a second read can land on an
+        empty beat even after a populated one was already seen).
+
+        M10: the payload can also oscillate CONTENT-wise -- a partial
+        first populated payload could be missing the entry a caller looks
+        for. So the `done` argument judges each newly-captured payload
+        INSIDE the loop, and only the deadline fails, instead of asserting
+        once against whichever payload happened to be first.
+        """
+        precheck = rest.start_connection_pre_check(**kwargs)
+        task_id = (precheck.get("taskId") if isinstance(precheck, dict)
+                   else None)
+        self.assertIsNotNone(
+            task_id, "pre-check returned no taskId: {0}".format(precheck))
+        result = {}
+        deadline = time.time() + 300
+        while time.time() < deadline:
+            payload = rest.connection_pre_check_status(
+                kwargs.get("username"), kwargs.get("password"), task_id)
+            if payload and payload.get("result"):
+                result = payload
+                if done(payload):
+                    return payload
+            time.sleep(5)
+        self.assertTrue(
+            result.get("result"),
+            "pre-check never returned per-node results within 300s: "
+            "{0}".format(result))
+        self.fail("no pre-check payload through {0} satisfied {1} within "
+                  "300s; the last with per-node results: {2}".format(
+                      rest.ip, getattr(done, "__name__", repr(done)),
+                      result))
 
     # ---- assertions ------------------------------------------------------
 
@@ -1045,7 +1143,7 @@ class XDCRCRLBase(XDCRNewBaseTest):
             "no certificate reports as revoked after uploading the CRL, so "
             "the revocation did not take: {0}".format(content))
 
-    def load_second_batch(self, key_prefix, num_items=100):
+    def load_second_batch(self, key_prefix, num_items=100, wait=True):
         """Load `num_items` NEW documents onto the SOURCE cluster only,
         under a key prefix distinct from the fixture's own initial load
         (`"<cluster-name>-key-"`, see `CouchbaseCluster.async_load_all_buckets`).
@@ -1071,10 +1169,15 @@ class XDCRCRLBase(XDCRNewBaseTest):
         documents. Overwriting the cached entry before calling works
         around the bug without reimplementing the loader that owns
         compression/batching/task-manager wiring.
+
+        wait=False starts the load and returns its tasks, one loader
+        thread per bucket; `task.result()` re-raises a loader's failure.
         """
         gen = BlobGenerator(key_prefix, key_prefix, self._value_size,
                             start=0, end=num_items)
         self.src_cluster._CouchbaseCluster__kv_gen[OPS.CREATE] = gen
+        if not wait:
+            return self.src_cluster.async_load_all_buckets_from_generator(gen)
         self.src_cluster.load_all_buckets_from_generator(gen)
 
     # ---- replication state, via the real framework API --------------------
@@ -1415,16 +1518,10 @@ class XDCRCRLLocalTests(XDCRCRLBase):
 
         # A fresh cert with a NEW serial, so the existing CRL cannot cover it.
         ca_cert, ca_key = self.cas["ca1"]
-        cn = "int-{0}-rotated".format(self.src_master.ip.replace(".", "-"))
-        cert, key, serial = self.crl.generate_leaf_cert(
-            ca_cert, ca_key, cn,
-            email_sans=["{0}@{1}".format(cn, INTERNAL_SAN_DOMAIN)])
-        self.assertTrue(
-            install_internal_client_cert(
-                self.src_master, self.crl.cert_to_pem(cert),
-                self.crl.key_to_pem(key)),
-            "reloadClientCertificate did not accept the rotated certificate")
-        self.internal_certs[self.src_master.ip] = (cert, key, serial)
+        self._issue_internal_cert(
+            self.src_master, ca_cert, ca_key, cn_suffix="-rotated",
+            failure_message="reloadClientCertificate did not accept the "
+                            "rotated certificate")
 
         # CRITICAL 1: assert_replication_moving() alone (source count ==
         # dest count) is satisfied vacuously here -- the fixture's only
@@ -1523,63 +1620,23 @@ class XDCRCRLLocalTests(XDCRCRLBase):
         self.revoke_internal_client_cert(self.src_cluster, [self.src_master])
         self._assert_revocation_took()   # I5
 
-        precheck = self.src_rest.start_connection_pre_check(
-            self.dest_master.ip, self.dest_master.port,
-            self.dest_master.rest_username, self.dest_master.rest_password,
-            "C2")
-        task_id = precheck.get("taskId") if isinstance(precheck, dict) else None
-        self.assertIsNotNone(
-            task_id, "pre-check returned no taskId: {0}".format(precheck))
+        def blames_local_revocation_not_target(payload):
+            # The POSITIVE signal. Do NOT require that "target connectivity
+            # issue" is absent: the correct message phrases it as a
+            # negation -- "...(possible local client-certificate revocation
+            # under the local cluster's CRL policy), not a target
+            # connectivity issue" -- so a check for absence trips on exactly
+            # the wording that proves the product got it right. Measured
+            # verbatim on 8.5.0-1077.
+            text = str(payload).lower()
+            return ("local client-certificate revocation" in text
+                    and "not a target connectivity issue" in text)
 
-        # The pre-check is asynchronous, and on 8.5.0-1077 `done` never
-        # flips to True at all: measured across 18 polls of one task, 12
-        # returned `done: False` WITH complete per-node results and 7
-        # returned `done: False` with `result: None` -- the payload
-        # oscillates rather than converging. So this polls for a payload
-        # that HAS results, never re-reading after deciding to assert (a
-        # second read can land on an empty beat even after a populated one
-        # was already seen).
-        #
-        # M10: the payload can also oscillate CONTENT-wise -- a partial
-        # first populated payload could be missing the P2P entry the
-        # substring checks below look for. Retry those substring checks
-        # INSIDE this same loop (against each newly-captured payload) and
-        # only fail at the deadline, instead of asserting once against
-        # whichever payload happened to be first.
-        result = {}
-        text = ""
-        deadline = time.time() + 300
-        while time.time() < deadline:
-            payload = self.src_rest.connection_pre_check_status(
-                self.dest_master.rest_username,
-                self.dest_master.rest_password, task_id)
-            if payload and payload.get("result"):
-                result = payload
-                text = str(result).lower()
-                if ("local client-certificate revocation" in text
-                        and "not a target connectivity issue" in text):
-                    break
-            time.sleep(5)
-        self.assertTrue(
-            result.get("result"),
-            "pre-check never returned per-node results within 300s: "
-            "{0}".format(result))
-
-        # Assert the POSITIVE signal. Do NOT assert that "target
-        # connectivity issue" is absent: the correct message phrases it as a
-        # negation -- "...(possible local client-certificate revocation
-        # under the local cluster's CRL policy), not a target connectivity
-        # issue" -- so a substring check for absence trips on exactly the
-        # wording that proves the product got it right. Measured verbatim
-        # on 8.5.0-1077.
-        self.assertIn(
-            "local client-certificate revocation", text,
-            "pre-check never attributes the failure to local client-cert "
-            "revocation within 300s: {0}".format(result))
-        self.assertIn(
-            "not a target connectivity issue", text,
-            "pre-check did not rule out target connectivity within 300s: "
-            "{0}".format(result))
+        self.run_connection_precheck(
+            self.src_rest, blames_local_revocation_not_target,
+            remoteIp=self.dest_master.ip, remotePort=self.dest_master.port,
+            username=self.dest_master.rest_username,
+            password=self.dest_master.rest_password, name="C2")
 
     def _revoke_and_restart_pipeline(self):
         """Shared driver: revoke the master's cert and force a pipeline
@@ -1712,6 +1769,11 @@ class XDCRCRLRemoteTests(XDCRCRLBase):
 
     def setUp(self):
         super(XDCRCRLRemoteTests, self).setUp()
+        self._setup_xdcr_client()
+
+    def _setup_xdcr_client(self):
+        """The reference's own client cert, a ca2 leaf, and the user on the
+        TARGET it authenticates as."""
         ca_cert, ca_key = self.cas["ca2"]
         # XDCR_CLIENT_CN, never a hardcoded literal: this CN must stay in
         # lockstep with the RBAC username _provision_xdcr_client_user()
@@ -1892,10 +1954,20 @@ class XDCRCRLRemoteTests(XDCRCRLBase):
         encoded = urllib.parse.urlencode(params)
         return self.src_rest._http_request(api, "POST", encoded)
 
-    def _convert_reference_to_full_encryption(self, cert_pem, key_pem):
+    def _convert_reference_to_full_encryption(self, cert_pem=None,
+                                              key_pem=None,
+                                              encryption_type="full",
+                                              extra_trust=""):
         """Edit the (already-created, plain) C1->C2 reference in place to
-        secureType=full, authenticated with `cert_pem`/`key_pem`. Uses the
-        wrapped, retrying modify_remote_cluster deliberately -- unlike
+        secureType=full, authenticated with `cert_pem`/`key_pem` -- or, with
+        no certificate, with the target's username and password.
+        encryption_type="half" makes it secureType=half instead, which takes
+        the username and password and no certificate (ipcXDCR's REF-5).
+        `extra_trust`, PEM text, is appended to the reference's trusted
+        certificate (ipcXDCR's REF-9: a joining node's own CA); the default
+        adds nothing.
+
+        Uses the wrapped, retrying modify_remote_cluster deliberately -- unlike
         _post_remote_cluster_raw's callers, this call is expected to
         succeed (the cert is not yet revoked at this point in every test
         that calls it) and should raise loudly if it does not, rather than
@@ -1910,11 +1982,11 @@ class XDCRCRLRemoteTests(XDCRCRLBase):
             self.dest_master.ip, self.dest_master.port,
             self.dest_master.rest_username, self.dest_master.rest_password,
             self.remote_ref_name, demandEncryption=1,
-            certificate=self._target_trust_certificate(),
+            certificate=self._target_trust_certificate() + extra_trust,
             clientCertificate=self._pem_str(cert_pem),
-            clientKey=self._pem_str(key_pem), encryptionType="full")
+            clientKey=self._pem_str(key_pem), encryptionType=encryption_type)
 
-    def _setup_full_encryption_replication(self):
+    def _setup_full_encryption_replication(self, client_cert=True):
         """Standard fixture for every test in this class: a plain reference
         + replication via the framework's own load_and_setup_xdcr() (same
         call XDCRCRLLocalTests uses), converted in place to secureType=full
@@ -1922,12 +1994,18 @@ class XDCRCRLRemoteTests(XDCRCRLBase):
         restarted so every test starts from an identical, already-settled
         state rather than trusting that the demandEncryption edit's own
         implicit pipeline restart already finished.
+
+        client_cert=False converts it with the target's username and
+        password instead (ipcXDCR's REF-1).
         """
         self.load_and_setup_xdcr()
         self.remote_ref_name = self._discover_remote_ref_name()
-        self._convert_reference_to_full_encryption(
-            self.crl.cert_to_pem(self.xdcr_client_cert),
-            self.crl.key_to_pem(self.xdcr_client_key))
+        if client_cert:
+            self._convert_reference_to_full_encryption(
+                self.crl.cert_to_pem(self.xdcr_client_cert),
+                self.crl.key_to_pem(self.xdcr_client_key))
+        else:
+            self._convert_reference_to_full_encryption()
         self.restart_pipeline(self.src_cluster)
         self.assert_replication_moving()
 
