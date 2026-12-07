@@ -83,6 +83,11 @@ class GSIEncryptionAtRestRebalance(GSIEncryptionAtRestBase, BaseSecondaryIndexin
         self.gsi_log_error_baseline = None
         if not getattr(self, "capella_run", False) and not self.input.param("skip_encryption_log_check", False):
             self.gsi_log_error_baseline = self.get_gsi_log_error_counts(label="[setUp] ")
+        if self.enable_log_encryption_at_rest:
+            # Rotated stats logs from earlier tests are on log keys reset_cluster deleted: they can't be re-encrypted
+            for node in self.servers:
+                log_dir = self.gsi_encryption_helper.get_log_path(node)
+                self._remote_command(node, f"rm -f {log_dir}/indexer_stats.log.* {log_dir}/projector_stats.log.*")
         self.log.info("==============  GSIEncryptionAtRestRebalance setup has completed ==============")
 
     def tearDown(self):
@@ -1877,9 +1882,10 @@ class GSIEncryptionAtRestRebalance(GSIEncryptionAtRestBase, BaseSecondaryIndexin
         3. Within the first stats persistence interval of that indexer: the persisted stats
            file, indexer_stats.log and the request-handler cache on it are encrypted with
            its in-use log key; scans
-        4. Leave a plaintext <codebook>.decrypt and a <codebook>.tmp next to a codebook, as a
-           crash during a codebook key operation does; kill -9 that indexer: both are
-           removed at codebook recovery; scans
+        4. Leave a <codebook>.tmp next to a codebook, as a crash during a codebook key
+           operation does, and a <codebook>.decrypt, as an older build left; kill -9 that
+           indexer: the .tmp is removed at codebook recovery, the .decrypt is left unchanged
+           (MB-75825: the codebook is decrypted in memory); scans
         5. Leave a <codebook>.tmp larger than the codebook and drop the bucket DEKs: the
            codebook is re-encrypted with a key in use and the stale tail of the .tmp is not
            carried into it; kill -9: the codebook recovers from disk with no corruption; scans
@@ -1949,7 +1955,9 @@ class GSIEncryptionAtRestRebalance(GSIEncryptionAtRestBase, BaseSecondaryIndexin
                                      f"on the added node: {failed}")
         self._run_vector_aware_scans(select_queries, "[STEP 3] ")
 
-        # STEP 4: stale .decrypt / .tmp next to a codebook are removed at recovery
+        # STEP 4: a stale .tmp next to a codebook is removed at recovery. MB-75825: recovery
+        # decrypts the codebook in memory, so a .decrypt left by an older build is not written,
+        # read or removed
         node, codebook = None, None
         for index_node in index_nodes:
             found = self._remote_command(
@@ -1966,19 +1974,24 @@ class GSIEncryptionAtRestRebalance(GSIEncryptionAtRestBase, BaseSecondaryIndexin
                                    f"chown --reference={codebook} {' '.join(stale_files)}")
         # indexer.log is encrypted with the log key, so plain grep finds nothing in it
         indexer_log = f"{self.gsi_encryption_helper.get_log_path(node)}/indexer.log"
-        removed_pattern = ["removeStaleCodebookFiles: Removed stale file"]
+        removed_pattern = ["removeStaleCodebookFile: Removed stale file"]
         removed_before = len(self.gsi_encryption_helper.grep_with_cbcat(node, indexer_log, removed_pattern,
                                                                         max_hits=100000))
         self.kill_indexer(node)
         self.sleep(10, "[STEP 4] Waiting for ns_server to restart the indexer")
         self.wait_for_indexer_ready([node], label="[STEP 4] ")
         self.wait_until_indexes_online()
-        left = self._remote_command(node, f"ls {' '.join(stale_files)} 2>/dev/null")
-        self.assertFalse(left, f"[STEP 4] Stale codebook files not removed at recovery on {node.ip}: {left}")
+        left = self._remote_command(node, f"ls {stale_files[1]} 2>/dev/null")
+        self.assertFalse(left, f"[STEP 4] Stale codebook .tmp not removed at recovery on {node.ip}: {left}")
         removed = len(self.gsi_encryption_helper.grep_with_cbcat(node, indexer_log, removed_pattern,
                                                                  max_hits=100000)) - removed_before
-        self.assertGreaterEqual(removed, 2, f"[STEP 4] Expected 2 'Removed stale file' lines on {node.ip}, "
+        self.assertGreaterEqual(removed, 1, f"[STEP 4] Expected a 'Removed stale file' line on {node.ip}, "
                                             f"found {removed}")
+        decrypt_file = self._remote_command(node, f"cat {stale_files[0]} 2>/dev/null")
+        self.assertEqual(decrypt_file, ["plaintext codebook left by a crash"],
+                         f"[STEP 4] MB-75825: {stale_files[0]} on {node.ip} was rewritten or removed at "
+                         f"recovery: the codebook was decrypted to disk")
+        self._remote_command(node, f"rm -f {stale_files[0]}")
         self._run_vector_aware_scans(select_queries, "[STEP 4] ")
 
         # STEP 5: a stale .tmp longer than the codebook does not leave its tail in the
@@ -1997,10 +2010,13 @@ class GSIEncryptionAtRestRebalance(GSIEncryptionAtRestBase, BaseSecondaryIndexin
         cfg = RestConnection(node).get_indexer_internal_stats()
         deadline = time.time() + 600 + (int(cfg.get("indexer.recovery.max_disksnaps", 4)) + 2) * int(
             cfg.get("indexer.timekeeper.forceCommitInterval", 300000)) // 1000
-        while not self.gsi_encryption_helper.verify_file_header_contains_any(node, codebook, new_keys)[0]:
+        # Bucket DEKs are per node: the first new keys seen may be other nodes'; re-read this node's
+        while not (new_keys and self.gsi_encryption_helper.verify_file_header_contains_any(node, codebook,
+                                                                                           new_keys)[0]):
             if time.time() > deadline:
                 self.fail(f"[STEP 5] Codebook {codebook} on {node.ip} not re-encrypted with any of {new_keys}")
             self.sleep(30, f"[STEP 5] Waiting for {codebook} to be re-encrypted with a new bucket key")
+            new_keys = sorted(set(self.get_indexer_in_use_key_ids([node], key_type="bucket")) - set(old_keys))
         self.gsi_encryption_helper.assert_no_temp_files(node, f"{RestConnection(node).get_index_path()}/@2i",
                                                         suffixes=(".tmp", ".decrypt"), timeout=120)
         new_size = int(self._remote_command(node, f"stat -c %s {codebook}")[0])
@@ -5250,6 +5266,127 @@ class GSIEncryptionAtRestRebalance(GSIEncryptionAtRestBase, BaseSecondaryIndexin
             validate_read_back=True, select_queries=all_select_queries)
         self.run_scan_validation(all_select_queries)
         self.log.info("TEST PASSED: test_gsi_encryption_shards_after_fbr")
+
+    def _codebook_key_ids(self, node):
+        """{codebook path: key ID in its encryption header} for every codebook on node."""
+        out = self._remote_command(
+            node, f"find {RestConnection(node).get_index_path()}/@2i -type f -path '*.index/codebook/*' "
+                  f"! -name '*.tmp' ! -name '*.decrypt' 2>/dev/null | while read f; do "
+                  f"echo \"$f $(dd if=\"$f\" bs=1 skip=28 count=36 2>/dev/null | tr -cd '[:print:]')\"; done")
+        return dict(line.split(" ", 1) if " " in line else (line, "") for line in out)
+
+    def test_gsi_ear_fbr_codebook_on_rotated_key(self):
+        """
+        MB-75825: a codebook still encrypted with a rotated (not dropped) bucket DEK moves to
+        another node in a file-based rebalance; that node decrypts it in memory with the key
+        shipped with the shards. Run with rebalance_mode=file, bhive_index=True and a spare node.
+
+        Steps:
+        1. Shard-based rebalance on; encrypted bucket with vector (codebook) and scalar
+           indexes; scans
+        2. Rotate the bucket DEK, keeping the old one: a new key is in use, and every codebook
+           on the source index node is still encrypted with an old key (only a DEK drop
+           re-encrypts a codebook)
+        3. Swap rebalance, the source node out and the spare in: the codebooks on the new node
+           are still encrypted with those old keys, which are in use there; they are recovered
+           from disk (isEncrypted: true) with no decrypt error or corruption; scans
+        4. kill -9 the new node's indexer: its codebooks recover from disk again; scans
+        """
+        self.log.info("STARTING TEST: test_gsi_ear_fbr_codebook_on_rotated_key")
+        index_nodes = self.verify_prerequisites(min_index_nodes=2)
+        if self.rebalance_mode != "file":
+            self.skipTest("Moves codebooks with shard transfer. Set rebalance_mode=file")
+        if not self.bhive_index:
+            self.skipTest("Needs vector indexes for codebooks. Set bhive_index=True")
+        spare_nodes = self.servers[self.nodes_init:]
+        self.assertTrue(spare_nodes, "Needs a spare node in the ini for the swap rebalance")
+        dest_node = spare_nodes[0]
+        recovered = "Slice::recoverCodebook: reading from disk is successful for path: .* isEncrypted: true"
+        errors = ["Error observed while decryptCodebookByChunk", "codebook appears to be corrupted"]
+
+        # STEP 1: shard-based rebalance, encrypted bucket, vector + scalar indexes, scans
+        self._enable_shard_rebalance_if_file_mode(step_prefix="[STEP 1]")
+        self.set_indexer_snapshot_settings(index_nodes, step_prefix="[STEP 1]")
+        bucket_names, _ = self._create_encrypted_test_buckets(num_buckets=1)
+        bucket_name = bucket_names[0]
+        query_node = self.get_nodes_from_services_map(service_type="n1ql")
+        select_queries = set()
+        for namespace in self.namespaces:
+            prefix = 'cbrot_' + ''.join(random.choices(string.ascii_letters + string.digits, k=5))
+            definitions = self._get_query_definitions(prefix=prefix, num_indexes_per_type=1)
+            select_queries.update(self._get_select_queries(*definitions, namespace))
+            self.gsi_util_obj.create_gsi_indexes(
+                create_queries=self._get_create_queries(*definitions, namespace, defer_build=False),
+                database=namespace, query_node=query_node)
+        self.wait_until_indexes_online()
+        self._run_vector_aware_scans(select_queries, "[STEP 1] ")
+
+        # STEP 2: rotate the bucket DEK; the old DEKs stay until their lifetime (10h) expires.
+        # Bucket DEKs are per node, and an index uses a new key only once it writes: copy docs
+        # until the source node has a new key in use
+        node_services = self.get_nodes_services()
+        source_node = max((n for n in index_nodes if 'kv' not in node_services.get(n.ip, '')),
+                          key=lambda n: len(self._codebook_key_ids(n)))
+        old_keys = set(self.get_indexer_in_use_key_ids(index_nodes, key_type="bucket"))
+        key_id = self.rest.get_bucket_json(bucket_name).get('encryptionAtRestKeyId')
+        self.set_bucket_dek_rotation_config(bucket_name, key_id, dek_rotation_interval=30, dek_lifetime=36000)
+        for attempt in range(20):
+            self.sleep(60, f"[STEP 2] Waiting for a DEK rotation on {source_node.ip}")
+            for namespace in self.namespaces:
+                result = self.run_cbq_query(
+                    query=f'INSERT INTO {namespace} (KEY "rot{attempt}_" || META(d).id, VALUE d) '
+                          f'SELECT d FROM {namespace} d WHERE d.color IS NOT MISSING LIMIT 100', server=query_node)
+                self.assertGreater(result.get("metrics", {}).get("mutationCount", 0), 0,
+                                   f"[STEP 2] No doc copied in {namespace}")
+            if set(self.get_indexer_in_use_key_ids([source_node], key_type="bucket")) - old_keys:
+                break
+        else:
+            self.fail(f"[STEP 2] No new bucket key in use on {source_node.ip} after 20 min (old: {old_keys})")
+        self.set_bucket_dek_rotation_config(bucket_name, key_id, dek_rotation_interval=36000, dek_lifetime=36000)
+        source_codebooks = self._codebook_key_ids(source_node)
+        self.assertTrue(source_codebooks, f"[STEP 2] No codebook on {source_node.ip}")
+        self.log.info(f"[STEP 2] Codebook keys on {source_node.ip}: {source_codebooks}")
+        not_old = {path: key for path, key in source_codebooks.items() if key not in old_keys}
+        self.assertFalse(not_old, f"[STEP 2] Codebooks on {source_node.ip} not encrypted with a key in use "
+                                  f"before the rotation {old_keys}: {not_old}")
+
+        # STEP 3: swap rebalance; the new node gets the codebooks by shard transfer
+        log_dir = self.gsi_encryption_helper.get_log_path(dest_node)
+
+        def dest_log_count(patterns):  # every indexer.log*: a rotation must not hide a line
+            out = self._remote_command(dest_node, f"zgrep -hcE '{'|'.join(patterns)}' {log_dir}/indexer.log* "
+                                                  f"2>/dev/null | awk '{{s+=$1}} END {{print s+0}}'")
+            return int(out[0]) if out else 0
+
+        recovered_before, errors_before = dest_log_count([recovered]), dest_log_count(errors)
+        self.log.info(f"[STEP 3] Swap rebalance: {source_node.ip} out, {dest_node.ip} in")
+        rebalance = self.cluster.async_rebalance(self.servers[:self.nodes_init], [dest_node], [source_node],
+                                                 services=["index"])
+        self.assertTrue(rebalance.result(), "[STEP 3] Swap rebalance failed")
+        self.wait_until_indexes_online()
+        for label in ("[STEP 3] ", "[STEP 4] "):
+            if label == "[STEP 4] ":
+                recovered_before = dest_log_count([recovered])
+                self.kill_indexer(dest_node)
+                self.sleep(10, "[STEP 4] Waiting for ns_server to restart the indexer")
+                self.wait_for_indexer_ready([dest_node], label=label)
+                self.wait_until_indexes_online()
+            dest_codebooks = self._codebook_key_ids(dest_node)
+            self.log.info(f"{label}Codebook keys on {dest_node.ip}: {dest_codebooks}")
+            self.assertTrue(dest_codebooks, f"{label}No codebook on {dest_node.ip}")
+            if label == "[STEP 3] ":  # the scenario: the new node decrypted codebooks on a rotated key
+                not_old = {path: key for path, key in dest_codebooks.items() if key not in old_keys}
+                self.assertFalse(not_old, f"{label}Codebooks on {dest_node.ip} not encrypted with a "
+                                          f"pre-rotation key {old_keys}: {not_old}")
+            in_use = set(self.get_indexer_in_use_key_ids([dest_node], key_type="bucket"))
+            self.assertTrue(set(dest_codebooks.values()) <= in_use,
+                            f"{label}Codebook keys {set(dest_codebooks.values())} not all in use on "
+                            f"{dest_node.ip}: {in_use}")
+            self.assertGreater(dest_log_count([recovered]), recovered_before,
+                               f"{label}No '{recovered}' on {dest_node.ip}")
+            self.assertEqual(dest_log_count(errors), errors_before, f"{label}{errors} logged on {dest_node.ip}")
+            self._run_vector_aware_scans(select_queries, label)
+        self.log.info("TEST PASSED: test_gsi_ear_fbr_codebook_on_rotated_key")
 
     # TODO(gsi-ear-coverage): MB-70278 cases not covered yet:
     #   - partly used shard: a shard that still hosts indexes that didn't move must not be

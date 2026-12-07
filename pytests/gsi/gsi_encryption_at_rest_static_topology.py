@@ -29,7 +29,7 @@ from couchbase_helper.documentgenerator import SDKDataLoader
 from couchbase_helper.query_definitions import QueryDefinition
 from membase.api.rest_client import RestConnection
 from lib.remote.remote_util import RemoteMachineShellConnection
-from .gsi_encryption_helpers import GSIEncryptionAtRestBase, _GSI_TYPE_TO_ENGINE
+from .gsi_encryption_helpers import GSIEncryptionAtRestBase, _GSI_TYPE_TO_ENGINE, _is_windows
 from .base_gsi import BaseSecondaryIndexingTests
 
 
@@ -8846,16 +8846,17 @@ class GSIEncryptionAtRestStaticTopology(GSIEncryptionAtRestBase, BaseSecondaryIn
             self.assertEqual(self._indexer_log_total(index_nodes, pattern), count, f"'{pattern}' in indexer.log")
         self.log.info("TEST PASSED: test_gsi_encryption_at_rest_codebook_lifecycle")
 
-    def _corrupt_codebook_and_recover(self, index_nodes, select_queries, label):
+    def _corrupt_codebook_and_recover(self, index_nodes, select_queries, label, truncate=False):
         """MB-69497: an encrypted codebook that cannot be decrypted is reported as
-        corrupted at warmup (no crash loop) and the index recovers."""
+        corrupted at warmup (no crash loop) and the index recovers. truncate (MB-75825):
+        cut its last block short instead of overwriting bytes in the middle."""
         node, path = None, None
         for index_node in index_nodes:
             shell = RemoteMachineShellConnection(index_node)
             try:
                 out, _ = shell.execute_command(
                     f"find {RestConnection(index_node).get_index_path()}/@2i -type f "
-                    f"-path '*_0.index/codebook/*' ! -name '*.tmp' 2>/dev/null | head -1")
+                    f"-path '*_0.index/codebook/*' ! -name '*.tmp' ! -name '*.decrypt' 2>/dev/null | head -1")
             finally:
                 shell.disconnect()
             found = [line.strip() for line in out if line.strip()]
@@ -8868,9 +8869,12 @@ class GSIEncryptionAtRestStaticTopology(GSIEncryptionAtRestBase, BaseSecondaryIn
         # The induced decrypt error is expected in indexer.log for the rest of this test.
         # Set on self: setUp resets self.allowed_encryption_log_patterns, which hides a class value.
         self.allowed_encryption_log_patterns = ("Error observed while decryptCodebookByChunk",)
+        # The tearDown log scan fails on any new "corruption" in indexer.log, which this logs
+        self.skip_log_scan = True
         shell = RemoteMachineShellConnection(node)
         try:
-            shell.execute_command(f"size=$(stat -c %s '{path}') && dd if=/dev/urandom of='{path}' bs=1 "
+            shell.execute_command(f"truncate -s -100 '{path}'" if truncate else
+                                  f"size=$(stat -c %s '{path}') && dd if=/dev/urandom of='{path}' bs=1 "
                                   f"count=64 seek=$((size / 2)) conv=notrunc")
         finally:
             shell.disconnect()
@@ -8883,6 +8887,217 @@ class GSIEncryptionAtRestStaticTopology(GSIEncryptionAtRestBase, BaseSecondaryIn
                            f"{label}'{corrupted_log}' not logged on {node.ip}")
         self.item_count_related_validations()
         self.run_scan_validation(select_queries)
+        return node, path
+
+    _DECRYPT_MARKER = "MB-75825 marker, not a codebook"
+
+    def _plant_decrypt_markers(self, index_nodes, label):
+        """MB-75825: put a <codebook>.decrypt marker next to every codebook on index_nodes.
+        Builds before 8.5.0-1573 remove it at recovery and decrypt the codebook to that path."""
+        planted = {}
+        for node in index_nodes:
+            shell = RemoteMachineShellConnection(node)
+            try:
+                out, _ = shell.execute_command(
+                    f"find {RestConnection(node).get_index_path()}/@2i -type f -path '*.index/codebook/*' "
+                    f"! -name '*.tmp' ! -name '*.decrypt' 2>/dev/null | while read f; do "
+                    f"echo '{self._DECRYPT_MARKER}' > \"$f.decrypt\" && "
+                    f"chown --reference=\"$f\" \"$f.decrypt\" && echo \"$f\"; done")
+            finally:
+                shell.disconnect()
+            codebooks = [line.strip() for line in out if line.strip()]
+            if codebooks:
+                planted[node] = codebooks
+                self.log.info(f"{label}Planted {len(codebooks)} codebook .decrypt markers on {node.ip}")
+        self.assertTrue(planted, f"{label}No codebook file on {[n.ip for n in index_nodes]}")
+        return planted
+
+    def _assert_decrypt_markers_unchanged(self, planted, label, skip=None):
+        """MB-75825: recovery decrypts codebooks in memory, so no .decrypt marker was removed
+        or rewritten. skip: a codebook that was not expected to recover. Removes the markers:
+        the codebook checks count every file in the codebook directories."""
+        changed = []
+        for node, codebooks in planted.items():
+            shell = RemoteMachineShellConnection(node)
+            try:
+                out, _ = shell.execute_command(
+                    f"for f in {' '.join(c for c in codebooks if c != skip)}; do "
+                    f"[ \"$(cat $f.decrypt 2>/dev/null)\" = '{self._DECRYPT_MARKER}' ] || echo $f.decrypt; done")
+                shell.execute_command(f"rm -f {' '.join(c + '.decrypt' for c in codebooks)}")
+            finally:
+                shell.disconnect()
+            changed += [f"{node.ip}:{line.strip()}" for line in out if line.strip()]
+        self.assertFalse(changed, f"{label}.decrypt markers removed or rewritten at recovery "
+                                  f"(codebook decrypted to disk): {changed}")
+
+    def test_gsi_ear_codebook_recovery_no_plaintext_file(self):
+        """
+        MB-75825: an encrypted vector codebook is decrypted into memory at recovery; no
+        plaintext copy (<codebook>.decrypt) is written next to it. Run with bhive_index=True.
+
+        Steps:
+        1. Bucket encrypted before the load, BHIVE and composite vector indexes trained:
+           codebooks encrypted with a bucket key in use
+        2. Plant a <codebook>.decrypt marker next to every codebook; kill -9 every indexer:
+           codebooks recovered from disk (isEncrypted: true, read back, same scans); every
+           marker unchanged (builds before 8.5.0-1573 remove it and write the plaintext there)
+        3. Drop DEKs: codebooks re-encrypted with a key in use; markers, kill -9: as in step 2
+        4. Markers; cut the end off one encrypted codebook, restart that indexer: reported as
+           corrupted (no crash loop), index recovers; other markers unchanged
+        """
+        self.log.info("STARTING TEST: test_gsi_ear_codebook_recovery_no_plaintext_file")
+        index_nodes = self.verify_prerequisites()
+        if not self.bhive_index:
+            self.skipTest("Needs vector indexes. Set bhive_index=True")
+        if any(_is_windows(node) for node in index_nodes):
+            self.skipTest("Finds and edits codebook files with Linux shell commands")
+        bucket_name = self.test_bucket
+        recovered = "Slice::recoverCodebook: reading from disk is successful for path: .* isEncrypted: true"
+
+        # STEP 1
+        select_queries = self._create_bucket_with_indexes(bucket_name, index_nodes, 'cbmem_',
+                                                          key_id=self.encryption_at_rest_id)
+        self._wait_for_codebooks(index_nodes, "encrypted", "[STEP 1] ")
+        try:
+            # STEP 2, STEP 3
+            for step, op in ((2, None), (3, "drop")):
+                label = f"[STEP {step}] "
+                if op:
+                    self._bucket_key_op(op, bucket_name, index_nodes, label)
+                    self._wait_for_codebooks(index_nodes, "encrypted", label)
+                planted = self._plant_decrypt_markers(index_nodes, label)
+                self._kill9_indexers_recover_from_snapshot(index_nodes, select_queries, label, done=recovered,
+                                                           failed="Error observed while decryptCodebookByChunk")
+                self._assert_decrypt_markers_unchanged(planted, label)
+
+            # STEP 4
+            planted = self._plant_decrypt_markers(index_nodes, "[STEP 4] ")
+            _, truncated = self._corrupt_codebook_and_recover(index_nodes, select_queries, "[STEP 4] ",
+                                                              truncate=True)
+            self._assert_decrypt_markers_unchanged(planted, "[STEP 4] ", skip=truncated)
+        finally:
+            for node in index_nodes:
+                shell = RemoteMachineShellConnection(node)
+                try:
+                    shell.execute_command(f"find {RestConnection(node).get_index_path()}/@2i -type f "
+                                          f"-path '*.index/codebook/*' -name '*.decrypt' -delete")
+                finally:
+                    shell.disconnect()
+        self.log.info("TEST PASSED: test_gsi_ear_codebook_recovery_no_plaintext_file")
+
+    def test_gsi_ear_large_codebook_multi_block_recovery(self):
+        """
+        MB-75825: a codebook larger than one 64 MiB encryption block (codebookChunkSize) is
+        decrypted into memory block by block. IVF<nlist> centroids take nlist * dimension * 4
+        bytes, so nlist is picked from `dimension` to give a codebook over 64 MiB; the
+        vectors are random floats generated with N1QL. Run with dimension=2048 and
+        num_of_docs_per_collection at least that nlist.
+
+        Steps:
+        1. Encrypted bucket, num_of_docs_per_collection docs with a random vector of
+           `dimension` floats; a BHIVE and a composite vector index with IVF<nlist>,SQ8:
+           codebooks encrypted with a bucket key in use, every one larger than 64 MiB; scans
+        2. Plant .decrypt markers; kill -9 every indexer: codebooks recovered from disk
+           (isEncrypted: true), no decrypt error, no rebuild, same scans; markers unchanged
+        3. Drop DEKs: codebooks re-encrypted with a key in use; as in step 2
+        4. Disable encryption: codebooks decrypted and written in plaintext; kill -9:
+           recovered from disk (isEncrypted: false), same scans
+        """
+        self.log.info("STARTING TEST: test_gsi_ear_large_codebook_multi_block_recovery")
+        index_nodes = self.verify_prerequisites()
+        if any(_is_windows(node) for node in index_nodes):
+            self.skipTest("Finds and edits codebook files with Linux shell commands")
+        block, dim = 64 * 1024 * 1024, int(self.dimension)
+        nlist = int(1.1 * block / (4 * dim)) + 1
+        self.assertGreaterEqual(self.num_of_docs_per_collection, nlist,
+                                f"IVF{nlist} needs num_of_docs_per_collection >= {nlist} to train")
+        bucket_name = self.test_bucket
+        keyspace = f"default:`{bucket_name}`._default._default"
+        query_node = self.get_nodes_from_services_map(service_type="n1ql")
+        failed = "Error observed while decryptCodebookByChunk"
+
+        # STEP 1
+        self.create_bucket_with_encryption(bucket_name, enable_encryption=True)
+        for start in range(0, self.num_of_docs_per_collection, 500):
+            end = min(start + 500, self.num_of_docs_per_collection)
+            self.run_cbq_query(
+                query=f'INSERT INTO {keyspace} (KEY k, VALUE v) SELECT "bigcb_" || TOSTRING(i) AS k, '
+                      f'{{"id": i, "emb": ARRAY ROUND(RANDOM(), 4) FOR j IN ARRAY_RANGE(0, {dim}) END}} AS v '
+                      f'FROM ARRAY_RANGE({start}, {end}) AS i', server=query_node)
+        count = self.run_cbq_query(query=f"SELECT RAW COUNT(*) FROM {keyspace}", server=query_node)["results"][0]
+        self.assertEqual(count, self.num_of_docs_per_collection, "[STEP 1] Docs in the bucket")
+        with_clause = json.dumps({"dimension": dim, "similarity": "L2_SQUARED", "description": f"IVF{nlist},SQ8",
+                                  "num_replica": self.num_index_replica, "defer_build": True})
+        self.run_cbq_query(query=f"CREATE VECTOR INDEX bigcb_bhive ON {keyspace}(emb VECTOR) WITH {with_clause}",
+                           server=query_node)
+        self.run_cbq_query(query=f"CREATE INDEX bigcb_composite ON {keyspace}(id, emb VECTOR) WITH {with_clause}",
+                           server=query_node)
+        self.run_cbq_query(query=f"BUILD INDEX ON {keyspace}(bigcb_bhive, bigcb_composite)", server=query_node)
+
+        def codebook_sizes():
+            sizes = {}
+            for node in index_nodes:
+                shell = RemoteMachineShellConnection(node)
+                try:
+                    out, _ = shell.execute_command(
+                        f"find {RestConnection(node).get_index_path()}/@2i -type f -path '*.index/codebook/*' "
+                        f"! -name '*.tmp' ! -name '*.decrypt' -printf '%s %p\\n'")
+                finally:
+                    shell.disconnect()
+                sizes.update({f"{node.ip}:{path}": int(size) for size, path in
+                              (line.strip().split(" ", 1) for line in out if line.strip())})
+            return sizes
+
+        # Right after BUILD INDEX indexStatus can still be empty, and wait_until_indexes_online
+        # then returns at once: wait for every replica's codebook (training) first
+        expected = 2 * (self.num_index_replica + 1)
+        timeout = int(self.input.param("index_online_timeout", 2400))
+        self._wait_until_no_problems(lambda: [f"{n} of {expected} codebooks written"
+                                              for n in [len(codebook_sizes())] if n != expected], "[STEP 1] ",
+                                     timeout=timeout)
+        self.wait_until_indexes_online(timeout=timeout)
+        self._wait_for_codebooks(index_nodes, "encrypted", "[STEP 1] ")
+        sizes = codebook_sizes()
+        self.log.info(f"[STEP 1] IVF{nlist} codebook sizes: {sizes}")
+        self.assertEqual(len(sizes), expected, f"[STEP 1] Codebooks: {sizes}")
+        small = {path: size for path, size in sizes.items() if size <= block}
+        self.assertFalse(small, f"[STEP 1] Codebooks not larger than one 64 MiB block: {small}")
+        vec = json.dumps(self.run_cbq_query(query=f'SELECT RAW emb FROM {keyspace} USE KEYS "bigcb_0"',
+                                            server=query_node)["results"][0])
+        ann = f"ORDER BY APPROX_VECTOR_DISTANCE(emb, {vec}, 'L2_SQUARED', 64) LIMIT 10"  # ~1.3 docs per centroid
+        select_queries = [f"SELECT META().id FROM {keyspace} USE INDEX (bigcb_bhive USING GSI) {ann}",
+                          f"SELECT META().id FROM {keyspace} USE INDEX (bigcb_composite USING GSI) WHERE id >= 0 {ann}"]
+        rows = self._scan_results(select_queries)
+        self.assertEqual(list(rows.values()), [10, 10], "[STEP 1] Rows from the vector scans")
+
+        try:
+            # STEP 2, STEP 3
+            for step, op in ((2, None), (3, "drop")):
+                label = f"[STEP {step}] "
+                if op:
+                    self._bucket_key_op(op, bucket_name, index_nodes, label)
+                    self._wait_for_codebooks(index_nodes, "encrypted", label)
+                planted = self._plant_decrypt_markers(index_nodes, label)
+                self._kill9_indexers_recover_from_snapshot(
+                    index_nodes, select_queries, label, failed=failed,
+                    done="Slice::recoverCodebook: reading from disk is successful for path: .* isEncrypted: true")
+                self._assert_decrypt_markers_unchanged(planted, label)
+        finally:
+            for node in index_nodes:
+                shell = RemoteMachineShellConnection(node)
+                try:
+                    shell.execute_command(f"find {RestConnection(node).get_index_path()}/@2i -type f "
+                                          f"-path '*.index/codebook/*' -name '*.decrypt' -delete")
+                finally:
+                    shell.disconnect()
+
+        # STEP 4
+        self._bucket_key_op("disable", bucket_name, index_nodes, "[STEP 4] ")
+        self._wait_for_codebooks(index_nodes, "plaintext", "[STEP 4] ")
+        self._kill9_indexers_recover_from_snapshot(
+            index_nodes, select_queries, "[STEP 4] ", failed=failed,
+            done="Slice::recoverCodebook: reading from disk is successful for path: .* isEncrypted: false")
+        self.log.info("TEST PASSED: test_gsi_ear_large_codebook_multi_block_recovery")
 
     def _bucket_in_use_key_ids(self, index_nodes, bucket_names):
         """{bucket: set(key IDs)} from every index node's GetInUseKeys."""
