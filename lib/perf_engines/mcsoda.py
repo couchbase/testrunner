@@ -824,7 +824,7 @@ class StoreMemcachedBinary(Store):
         self.cmds = 0
         self.ops = 0
         self.previous_ops = 0
-        self.buf = ''
+        self.buf = b''
         self.arpa = [(CMD_ADD,     True),
                      (CMD_REPLACE, True),
                      (CMD_APPEND,  False),
@@ -871,7 +871,7 @@ class StoreMemcachedBinary(Store):
         return []
 
     def inflight_complete(self, inflight_arr):
-        return ''.join(inflight_arr)
+        return b''.join(inflight_arr)
 
     def inflight_send(self, inflight_msg):
         try:
@@ -1058,6 +1058,11 @@ class StoreMemcachedBinary(Store):
 
     def cmd_append(self, cmd, key_num, key_str, data, expiration, grp):
         self.cmds += 1
+        # The packet is built by joining bytes, so key and value must be bytes
+        if isinstance(key_str, str):
+            key_str = key_str.encode()
+        if isinstance(data, str):
+            data = data.encode()
         if cmd[0] == 'g' or cmd[0] == 'q':
             hdr, vbucketId = self.header(CMD_GET, key_str, '', opaque=self.cmds)
             m = self.inflight_append_buffer(grp, vbucketId, CMD_GET, self.cmds)
@@ -1079,7 +1084,7 @@ class StoreMemcachedBinary(Store):
             rv = (0, 0, 0, 1, 0)
             curr_cmd, have_extra = self.arpa[self.cur.get('cur-sets', 0) % len(self.arpa)]
             if not have_extra:
-                curr_extra = ''
+                curr_extra = b''
 
         hdr, vbucketId = self.header(curr_cmd, key_str, data,
                                      extra=curr_extra, opaque=key_num)
@@ -1148,7 +1153,7 @@ class StoreMembaseBinary(StoreMemcachedBinary):
         s_bufs = inflight_grp['s_bufs']
         for server in list(s_bufs.keys()):
             buffers = s_bufs[server]
-            rv.append((server, ''.join(buffers)))
+            rv.append((server, b''.join(buffers)))
         return rv
 
     def inflight_send(self, inflight_msg):
@@ -1172,7 +1177,7 @@ class StoreMembaseBinary(StoreMemcachedBinary):
                     conn = self.awareness.memcacheds[server]
                     if timeout_sec > 0:
                         conn.s.settimeout(timeout_sec)
-                    sent = conn.s.send(buf)
+                    sent = conn.s.send(buf[sent_tuple:])
                     if sent == 0:
                         self.save_error("socket.send returned 0")
                         log.error("socket.send returned 0")
@@ -1202,10 +1207,10 @@ class StoreMembaseBinary(StoreMemcachedBinary):
                 try:
                     recvBuf = conn.recvBuf
                 except AttributeError:
-                    recvBuf = ''
-                if expectBuffer == False and recvBuf != '':
-                    raise Exception("Was expecting empty buffer, but have (" +
-                                    str(len(recvBuf)) + "): " + recvBuf)
+                    recvBuf = b''
+                if expectBuffer == False and recvBuf:
+                    raise Exception("Was expecting empty buffer, but have (%d): %r"
+                                    % (len(recvBuf), recvBuf))
                 cmds = s_cmds[server]
                 for i in range(cmds):
                     try:

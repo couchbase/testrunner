@@ -760,17 +760,34 @@ class RebalanceHelper():
         return node_picked
 
     @staticmethod
-    def pick_nodes(master, howmany=1, target_node = None):
-        rest = RestConnection(master)
-        nodes = rest.node_statuses()
-        picked = []
-        for node_for_stat in nodes:
-            if (node_for_stat.ip != master.ip or  str(node_for_stat.port) != master.port) and node_for_stat.replication > 0:
-                if target_node ==  None:
-                    picked.append(node_for_stat)
-                elif target_node.ip == node_for_stat.ip:
-                    picked.append(node_for_stat)
-                    return picked
-                if len(picked) == howmany:
-                    break
-        return picked
+    def pick_nodes(master, howmany=1, target_node = None, timeout=0):
+        """Pick up to howmany nodes, other than master, whose replication
+        status in /nodeStatuses is above 0.
+
+        Right after a rebalance, ns_server reports replication 0 for a node
+        until its cm_failover_safeness_level metric has enough samples (about
+        20-30 seconds), so an early call can pick no nodes. With timeout (in
+        seconds), keep retrying until min(howmany, other nodes) are picked.
+        """
+        end_time = time.time() + timeout
+        while True:
+            rest = RestConnection(master)
+            nodes = rest.node_statuses()
+            picked = []
+            for node_for_stat in nodes:
+                if (node_for_stat.ip != master.ip or  str(node_for_stat.port) != master.port) and node_for_stat.replication > 0:
+                    if target_node ==  None:
+                        picked.append(node_for_stat)
+                    elif target_node.ip == node_for_stat.ip:
+                        picked.append(node_for_stat)
+                        return picked
+                    if len(picked) == howmany:
+                        break
+            others = [node for node in nodes
+                      if node.ip != master.ip or str(node.port) != master.port]
+            wanted = min(howmany, len(others))
+            if len(picked) >= wanted or time.time() >= end_time:
+                return picked
+            log.info("Picked {0} of {1} nodes, the rest report replication 0. "
+                     "Retrying in 5 secs".format(len(picked), wanted))
+            time.sleep(5)

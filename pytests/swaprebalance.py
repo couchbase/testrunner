@@ -167,6 +167,15 @@ class SwapRebalanceBase(unittest.TestCase):
         time.sleep(timeout)
 
     @staticmethod
+    def _pick_nodes_to_remove(self, master, howmany):
+        # Picking right after the initial rebalance can return no nodes,
+        # which turns the swap rebalance into a plain rebalance in
+        nodes = RebalanceHelper.pick_nodes(master, howmany=howmany, timeout=120)
+        self.assertTrue(nodes, msg="No node to remove: every node reports "
+                                   "replication 0 in /nodeStatuses")
+        return nodes
+
+    @staticmethod
     def _create_default_bucket(self, replica=1):
         name = "default"
         master = self.servers[0]
@@ -305,7 +314,7 @@ class SwapRebalanceBase(unittest.TestCase):
         # Start the swap rebalance
         current_nodes = RebalanceHelper.getOtpNodeIds(master)
         self.log.info("current nodes : {0}".format(current_nodes))
-        toBeEjectedNodes = RebalanceHelper.pick_nodes(master, howmany=self.num_swap)
+        toBeEjectedNodes = SwapRebalanceBase._pick_nodes_to_remove(self, master, self.num_swap)
         optNodesIds = [node.id for node in toBeEjectedNodes]
 
         if self.swap_orchestrator:
@@ -395,7 +404,7 @@ class SwapRebalanceBase(unittest.TestCase):
         # Start the swap rebalance
         current_nodes = RebalanceHelper.getOtpNodeIds(master)
         self.log.info("current nodes : {0}".format(current_nodes))
-        toBeEjectedNodes = RebalanceHelper.pick_nodes(master, howmany=self.num_swap)
+        toBeEjectedNodes = SwapRebalanceBase._pick_nodes_to_remove(self, master, self.num_swap)
         optNodesIds = [node.id for node in toBeEjectedNodes]
         if self.swap_orchestrator:
             status, content = ClusterOperationHelper.find_orchestrator(master)
@@ -513,7 +522,7 @@ class SwapRebalanceBase(unittest.TestCase):
         # Start the swap rebalance
         current_nodes = RebalanceHelper.getOtpNodeIds(master)
         self.log.info("current nodes : {0}".format(current_nodes))
-        toBeEjectedNodes = RebalanceHelper.pick_nodes(master, howmany=self.failover_factor)
+        toBeEjectedNodes = SwapRebalanceBase._pick_nodes_to_remove(self, master, self.failover_factor)
         optNodesIds = [node.id for node in toBeEjectedNodes]
 
         # List of servers that will not be failed over
@@ -614,7 +623,7 @@ class SwapRebalanceBase(unittest.TestCase):
 
         # Start the swap rebalance
         self.log.info("current nodes : {0}".format(RebalanceHelper.getOtpNodeIds(master)))
-        toBeEjectedNodes = RebalanceHelper.pick_nodes(master, howmany=self.failover_factor)
+        toBeEjectedNodes = SwapRebalanceBase._pick_nodes_to_remove(self, master, self.failover_factor)
         optNodesIds = [node.id for node in toBeEjectedNodes]
         if self.fail_orchestrator:
             status, content = ClusterOperationHelper.find_orchestrator(master)
