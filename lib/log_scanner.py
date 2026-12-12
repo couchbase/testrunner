@@ -78,7 +78,10 @@ class LogScanner(object):
             },
             "kv": {
                 "projector.log": {
-                    "keywords" : ["panic", "Error parsing XATTR"]
+                    "keywords" : ["panic", "Error parsing XATTR"],
+                    # MB-60478 (won't fix): projector panics once on restart
+                    # after the REST port is changed
+                    "ignore_keywords" : ["Unable to find given hostport in cbauth database"]
                 },
                 "*xdcr*.log": {
                     "keywords" : ["panic", "non-recoverable error from xmem client. response status=KEY_ENOENT",
