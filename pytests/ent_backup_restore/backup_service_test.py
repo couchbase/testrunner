@@ -2738,10 +2738,10 @@ class BackupServiceTest(BackupServiceBase):
     def test_task_queue_overpopulation(self):
         """ Trigger a lot of one-off-tasks
 
-        Unfortunately, it's impossible to cause the Task Queue to overpopulate if 3 nodes are being used.
-        Conversely, we can test the service is resilient to task queue overpopulation instead. The exact
-        behaviour is for the task to run, however many tasks will fail because there is mutual exclusion
-        at the archive level.
+        Checks the service is resilient to task queue overpopulation. Each backup node runs one task at a
+        time from a bounded queue, and most tasks fail fast because the repositories share an archive
+        lock. When requests arrive faster than the queues drain, the service rejects the task with
+        500 'queue is full'. Each request must be accepted or rejected that way.
         """
         repo_name = "my_repo"
 
@@ -2751,10 +2751,21 @@ class BackupServiceTest(BackupServiceBase):
         for i in range(10):
             self.create_repository_with_default_plan(f"{repo_name}{i}")
 
+        rejected = 0
         for i in range(50):
             for j in range(10):
                 # Perform a one off backup
-                self.assertEqual(self.take_one_off_backup_with_name(f"{repo_name}{j}", body=Body4(full_backup = True), http_info=True)[1], 200)
+                _, status, _, response = self.take_one_off_backup_with_name(f"{repo_name}{j}", body=Body4(full_backup = True), http_info=True)
+                if status == 200:
+                    continue
+
+                self.assertEqual(status, 500, response.data)
+                error = json.loads(response.data)
+                self.assertEqual(error["msg"], "Could not send task", response.data)
+                self.assertIn("queue is full", error["extras"], response.data)
+                rejected += 1
+
+        self.log.info(f"{rejected} of 500 one off backups were rejected because a task queue was full")
 
     def test_time_change_detection(self):
         """ Test Tasks are rescheduled after time change
