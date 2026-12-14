@@ -5611,24 +5611,23 @@ class EnterpriseBackupRestoreTest(EnterpriseBackupRestoreBase, NewUpgradeBaseTes
                                                           enforce_tls=self.enforce_tls, x509=self.input.param("x509", False),
                                                           **self._encryption_task_kwargs())
 
-        # We need to wait until the data transfer starts before we pause memcached.
-        # Read the backup file output until we find evidence of a DCP connection,
-        # or the backup finishes.
+        # Pause memcached only once mutations are flowing: cbbackupmgr reports
+        # "Stream has been inactive" only for streams that have received data, so a
+        # pause straight after the streams open logs nothing. A vBucket finishing
+        # means the streams opened alongside it are mid-transfer.
         backup_client = RemoteMachineShellConnection(self.backupset.backup_host)
-        # 8.1 moved the backup sub-command log under the repo directory; the helper
-        # globs both the 8.0 and 8.1 locations.  Search the whole file, not just the
-        # last line, so the DCP evidence isn't missed.  Match "Creating DCP stream", not
-        # " (DCP) ": the first such line precedes any stream, and pausing then stalls the backup.
-        command = "grep 'Creating DCP stream' {} 2>/dev/null".format(self._backup_log_path_glob())
+        # The helper globs both the 8.0 and 8.1+ backup log locations
+        command = "grep -m1 'Stream closed because all items were streamed' {} 2>/dev/null" \
+            .format(self._backup_log_path_glob())
         Future.wait_until(
             lambda: (bool(backup_client.execute_command(command)[0]) or backup_result.done()),
             lambda x: x is True,
             200,
             interval_time=0.1,
             exponential_backoff=False)
-        # If the backup finished and we never saw a DCP connection something's not right.
+        # If the backup finished before the transfer was seen something's not right.
         if backup_result.done():
-            self.fail("Never found evidence of open DCP stream in backup logs.")
+            self.fail("Never found evidence of DCP data transfer in backup logs.")
         # Pause memcached to trigger the log message.
         cluster_client.pause_memcached(self.os_name, timesleep=200)
         cluster_client.unpause_memcached(self.os_name)
