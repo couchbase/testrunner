@@ -326,7 +326,8 @@ class RQGTestsNew(BaseRQGTests):
             try:
                 self.n1ql_helper._verify_results_rqg(subquery, aggregate, sql_result=sql_result, n1ql_result=n1ql_result,
                                                      hints=hints, aggregate_pushdown=self.aggregate_pushdown,
-                                                     window_function_test=self.window_function_test, delta=self.delta)
+                                                     window_function_test=self.window_function_test, delta=self.delta,
+                                                     string_coerced_columns=self._uses_mixed_type_null_function(n1ql_query))
             except Exception as ex:
                 self.log.info(ex)
                 traceback.print_exc()

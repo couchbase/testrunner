@@ -631,6 +631,8 @@ class BaseRQGTests(BaseTestCase):
                         if index_statement != "":
                             try:
                                 prepared_index_statement, index_name, index_bucket = self.translate_index_statement(index_statement)
+                                if (index_bucket, index_name) in self._advise_index_cache():
+                                    continue
                                 # insert randomization logic for partitioned vs non_partitioned indexes
                                 chance_of_partitioned = random.randint(1, 100)
                                 if chance_of_partitioned <= 30:
@@ -647,8 +649,10 @@ class BaseRQGTests(BaseTestCase):
                                         self.log.info(prepared_index_statement)
                                     self.n1ql_helper.run_cbq_query(prepared_index_statement)
                                     self.n1ql_helper._wait_for_index_online(index_bucket,index_name)
+                                self._advise_index_cache().add((index_bucket, index_name))
                             except CBQError as ex:
                                 if "already exists" in str(ex) or "alreadyexists" in str(ex):
+                                    self._advise_index_cache().add((index_bucket, index_name))
                                     continue
 
                 if "covering_indexes" in advise_result["results"][0]["advice"]["adviseinfo"][
@@ -658,6 +662,8 @@ class BaseRQGTests(BaseTestCase):
                         if index_statement != "":
                             try:
                                 prepared_index_statement, index_name, index_bucket = self.translate_index_statement(index_statement)
+                                if (index_bucket, index_name) in self._advise_index_cache():
+                                    continue
                                 chance_of_partitioned = random.randint(1, 100)
                                 if chance_of_partitioned <= 30:
                                     use_partitioned = True
@@ -673,8 +679,10 @@ class BaseRQGTests(BaseTestCase):
                                         self.log.info(prepared_index_statement)
                                     self.n1ql_helper.run_cbq_query(prepared_index_statement)
                                     self.n1ql_helper._wait_for_index_online(index_bucket,index_name)
+                                self._advise_index_cache().add((index_bucket, index_name))
                             except CBQError as ex:
                                 if "already exists" in str(ex) or "alreadyexists" in str(ex):
+                                    self._advise_index_cache().add((index_bucket, index_name))
                                     continue
 
     def count_secondary_indexes(self):
@@ -683,6 +691,14 @@ class BaseRQGTests(BaseTestCase):
 
     def remove_all_secondary_indexes(self):
         self.n1ql_helper.drop_all_indexes()
+        self._advise_index_cache().clear()
+
+    def _advise_index_cache(self):
+        """(bucket, index name) of advisor indexes already created, so a later query that gets
+        the same advice skips the CREATE INDEX instead of failing with 'already exists'."""
+        if not hasattr(self, "_created_advise_indexes"):
+            self._created_advise_indexes = set()
+        return self._created_advise_indexes
 
     def _run_basic_test(self, query_test_map, test_case_number, result_queue, failure_record_queue=None):
         n1ql_query = query_test_map["n1ql"]
@@ -901,6 +917,29 @@ class BaseRQGTests(BaseTestCase):
             n1ql_query = self._add_order_by_tiebreaker(n1ql_query)
         return sql_query, n1ql_query
 
+    def _uses_mixed_type_null_function(self, query):
+        """COALESCE/NVL/IFNULL and friends can return a different type per row; MySQL then returns the
+        whole column as strings, so the compare must allow for that."""
+        return bool(re.search(r"\b(COALESCE|NVL2?|IFNULL|IFMISSING|IFMISSINGORNULL)\s*\(", query or "", re.IGNORECASE))
+
+    def _order_by_tie_keys(self, query):
+        """Plain ORDER BY fields of a query that pages with LIMIT/OFFSET, or None. FTS runs keep the
+        generated ORDER BY (no primary key tie-breaker), so the compare needs these to allow for ties."""
+        upper_query = query.upper()
+        order_by = upper_query.rfind("ORDER BY")
+        if order_by == -1:
+            return None
+        paging = re.search(r"\b(LIMIT|OFFSET)\b", upper_query[order_by:])
+        if not paging:
+            return None
+        keys = []
+        for part in query[order_by + len("ORDER BY"):order_by + paging.start()].split(","):
+            part = re.sub(r"\b(ASC|DESC|NULLS\s+FIRST|NULLS\s+LAST)\b", "", part, flags=re.IGNORECASE).strip()
+            if not re.fullmatch(r"[\w.`]+", part):
+                return None
+            keys.append(part.split(".")[-1].strip("`"))
+        return keys or None
+
     def _add_order_by_tiebreaker(self, query):
         # Rows that tie on a non-unique ORDER BY come back in any order, so MySQL and N1QL can page
         # different rows through LIMIT/OFFSET; ordering by the primary key last makes the page deterministic
@@ -1110,10 +1149,50 @@ class BaseRQGTests(BaseTestCase):
         self.n1ql_query_runner_wrapper(n1ql_query=n1ql_query, server=self.n1ql_server)
         actual_result = self.n1ql_helper.run_cbq_query(query="EXPLAIN "+n1ql_query, server=self.n1ql_server)
         self.log.info("EXPLAIN PLAN :: "+str(actual_result))
-        if "PrimaryScan" in str(actual_result['results'][0]['plan']):
+        plan_str = str(actual_result['results'][0]['plan'])
+        if "PrimaryScan" in plan_str:
+            # With CBO on, a WHERE clause built from OR branches (often with != / NOT LIKE /
+            # leading-wildcard LIKE that no index can serve) is costed against a full scan, and a
+            # primary or sequential scan can be the cheaper plan. That is the optimizer's choice.
+            if "optimizer_estimates" in plan_str and self._where_has_or(n1ql_query):
+                self.log.info("PrimaryScan accepted: CBO chose a full scan for an OR predicate")
+                return {"success": True, "result": "Pass"}
+            # A primary scan is only wrong when a secondary index could serve the query.
+            # If ADVISE has nothing to recommend (e.g. no usable predicate), the primary
+            # scan is the expected plan, not a failure.
+            if not self._advise_recommends_index(n1ql_query):
+                self.log.info("PrimaryScan accepted: ADVISE has no index recommendation for this query")
+                return {"success": True, "result": "Pass"}
             return {"success": False, "result": "Fail"}
         else:
             return {"success": True, "result": "Pass"}
+
+    @staticmethod
+    def _where_has_or(n1ql_query):
+        m = re.search(r"\bWHERE\b(.*?)(\bGROUP\s+BY\b|\bORDER\s+BY\b|\bLIMIT\b|\bOFFSET\b|\bUNION\b|$)",
+                      n1ql_query, re.IGNORECASE | re.DOTALL)
+        return bool(m and re.search(r"\bOR\b", m.group(1), re.IGNORECASE))
+
+    def _advise_recommends_index(self, n1ql_query):
+        """True if ADVISE recommends any index for the query, or any part of a UNION.
+        Errors count as True, so an unexpected ADVISE failure keeps the check failing."""
+        if "UNION ALL" in n1ql_query:
+            parts = n1ql_query.split(' UNION ALL ')
+        else:
+            parts = n1ql_query.split(' UNION ')
+        for part in parts:
+            query = re.sub(r"^\((.*?)\)$", r"\1", re.sub(r"^PREPARE\s+", "", part.strip()))
+            try:
+                advise_result = self.n1ql_helper.run_cbq_query(query="ADVISE " + self.prepare_advise_query(n1ql_query=query),
+                                                               server=self.n1ql_server)
+                adviseinfo = advise_result["results"][0]["advice"]["adviseinfo"]
+            except Exception as e:
+                self.log.info("ADVISE failed, keeping the PrimaryScan failure: {0}".format(e))
+                return True
+            recommended = adviseinfo.get("recommended_indexes") if isinstance(adviseinfo, dict) else None
+            if isinstance(recommended, dict) and (recommended.get("indexes") or recommended.get("covering_indexes")):
+                return True
+        return False
 
     def _run_queries_and_verify(self, aggregate=False, subquery=False, n1ql_query=None, sql_query=None, expected_result=None):
         query_context = ""
@@ -1145,6 +1224,14 @@ class BaseRQGTests(BaseTestCase):
                 else:
                     n1ql_query = n1ql_query.replace(bucket, bucket + "._default._default")
             n1ql_query = n1ql_query.replace("table_010", "table_10._default._default")
+            if not skip:
+                # Return a failure rather than raise: each query runs in its own thread, and an exception
+                # there ends the thread without a result, so the query would drop out of the totals.
+                message = ("use_query_context=True but none of self.advise_dict's bucket names "
+                           "matched the query text, so query_context could not be set and the "
+                           "keyspace was left unscoped: {0}".format(n1ql_query))
+                self.log.error(message)
+                return {"success": False, "result": message}
 
         fts_query = n1ql_query
         cbas_query = n1ql_query
@@ -1296,13 +1383,16 @@ class BaseRQGTests(BaseTestCase):
                     return {"success": False, "result": str("different results")}
             try:
                 if self.use_fts:
-                    self.n1ql_helper._verify_results_rqg(subquery, aggregate, sql_result=fts_result, n1ql_result=n1ql_result, hints=hints, aggregate_pushdown=self.aggregate_pushdown,use_fts=self.use_fts)
+                    self.n1ql_helper._verify_results_rqg(subquery, aggregate, sql_result=fts_result, n1ql_result=n1ql_result, hints=hints, aggregate_pushdown=self.aggregate_pushdown,use_fts=self.use_fts,
+                                                         order_by_keys=self._order_by_tie_keys(n1ql_query))
                 elif self.use_analytics:
                     self.n1ql_helper._verify_results_rqg(subquery, aggregate, sql_result=analytics_result, n1ql_result=n1ql_result, hints=hints, aggregate_pushdown=self.aggregate_pushdown)
                 elif self.use_udf:
                     self.n1ql_helper._verify_results_rqg(subquery, aggregate, sql_result=udf_result, n1ql_result=n1ql_result, hints=hints, aggregate_pushdown=self.aggregate_pushdown)
                 else:
-                    self.n1ql_helper._verify_results_rqg(subquery, aggregate, sql_result=sql_result, n1ql_result=n1ql_result, hints=hints, aggregate_pushdown=self.aggregate_pushdown)
+                    self.n1ql_helper._verify_results_rqg(subquery, aggregate, sql_result=sql_result, n1ql_result=n1ql_result, hints=hints, aggregate_pushdown=self.aggregate_pushdown,
+                                                         string_coerced_columns=self._uses_mixed_type_null_function(n1ql_query),
+                                                         sample_stat_function=bool(re.search(r"\b(VARIANCE|VARIANCE_SAMP|VAR_SAMP|STDDEV|STDDEV_SAMP)\s*\(", n1ql_query or "", re.IGNORECASE)))
             except Exception as ex:
                 self.log.info(ex)
                 traceback.print_exc()
@@ -1786,6 +1876,8 @@ class BaseRQGTests(BaseTestCase):
                     except Exception as ex:
                         self.log.info("Error: " + str(ex))
             self.wait_for_index_drop(list(info["indexes"].keys()))
+        # indexes were dropped outside remove_all_secondary_indexes(): forget what the advisor created
+        self._advise_index_cache().clear()
 
     def _analyze_result(self, result):
         check = True

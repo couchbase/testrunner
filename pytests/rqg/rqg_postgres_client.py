@@ -136,6 +136,7 @@ class RQGPostgresClient(PostgresClient):
         return self._gen_json_from_results(columns, rows)
 
     def _execute_query(self, query=""):
+        query = self._bool_min_max_for_postgres(query)
         cursor = self.connection.cursor(cursor_factory=psycopg2.extras.DictCursor)
         cursor.execute(query)
 
@@ -146,6 +147,14 @@ class RQGPostgresClient(PostgresClient):
             columns.append({"column_name" : row[0], "type" : row[1]})
 
         return columns, rows
+
+    @staticmethod
+    def _bool_min_max_for_postgres(query):
+        """Postgres has no MAX/MIN for boolean ("function max(boolean) does not exist"); MySQL and N1QL
+        do, and for booleans they are the same as BOOL_OR/BOOL_AND."""
+        field = r"((?:[\w\"`]+\.)*\"?bool_field\w*\"?)"
+        query = re.sub(r"\bMAX\s*\(\s*" + field + r"\s*\)", r"BOOL_OR(\1)", query, flags=re.IGNORECASE)
+        return re.sub(r"\bMIN\s*\(\s*" + field + r"\s*\)", r"BOOL_AND(\1)", query, flags=re.IGNORECASE)
 
     def _gen_json_from_results(self, columns, rows, round_level=0):
         data = []

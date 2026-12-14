@@ -3492,7 +3492,7 @@ class RemoteMachineShellConnection(KeepRefs):
         return success
 
     def execute_commands_inside(self, main_command,query, queries,bucket1,password,bucket2,source,subcommands=[], min_output_size=0,
-                                end_msg='', timeout=250):
+                                end_msg='', timeout=250, exec_wait=10):
         self.extract_remote_info()
         filename = "/tmp/test2"
         iswin=False
@@ -3561,24 +3561,21 @@ class RemoteMachineShellConnection(KeepRefs):
         output=""
         if self.remote:
             (stdin, stdout, stderro) = self._ssh_client.exec_command(main_command)
-            time.sleep(10)
-            count = 0
-            for line in stdout.readlines():
-                if (count == 0) and line.lower().find("error") > 0:
-                   output = "status:FAIL"
-                   break
-
-                #if line.find("results") > 0 or line.find("status") > 0 or line.find("metrics") or line.find("elapsedTime")> 0 or  line.find("executionTime")> 0 or line.find("resultCount"):
-                if (count > 0):
-                    output+=line.strip()
-                    output = output.strip()
-                    if "Inputwasnotastatement" in output:
-                        output = "status:FAIL"
-                        break
-                    if "timeout" in output:
-                        output = "status:timeout"
-                else:
-                    count+=1
+            # readlines() below already blocks until the command finishes; this extra wait is
+            # kept as the default (10s) for callers that may depend on it. Pass exec_wait=0 to skip.
+            if exec_wait:
+                time.sleep(exec_wait)
+            lines = stdout.readlines()
+            # Same result as appending line by line, but built once: re-stripping and re-scanning
+            # the whole accumulated string on every line made large results take minutes.
+            if lines and lines[0].lower().find("error") > 0:
+                output = "status:FAIL"
+            else:
+                output = "".join(line.strip() for line in lines[1:]).strip()
+                if "Inputwasnotastatement" in output:
+                    output = "status:FAIL"
+                elif "timeout" in output:
+                    output = "status:timeout"
             stdin.close()
             stdout.close()
             stderro.close()

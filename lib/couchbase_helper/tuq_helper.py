@@ -1,6 +1,8 @@
 import json
 import ast
+import math
 import re
+from decimal import Decimal
 import testconstants
 import time
 from couchbase_helper.tuq_generators import TuqGenerators
@@ -321,8 +323,13 @@ class N1QLHelper():
                 # row_iterator.meta['results'] = content
                 # result = row_iterator.meta
             except Exception as e:
-                # This will parse the resulting HTTP error and return only the dictionary containing the query results
-                result = ast.literal_eval(str(e).split("value=")[1].split(", http_status")[0])
+                # This will parse the resulting HTTP error and return only the dictionary containing the query results.
+                # Not every SDK exception formats this way (e.g. KeyspaceNotFoundException has no "value="
+                # substring) - re-raise those unchanged instead of masking them with an unrelated IndexError.
+                if "value=" in str(e):
+                    result = ast.literal_eval(str(e).split("value=")[1].split(", http_status")[0])
+                else:
+                    raise
         elif self.use_rest:
             query_params = {}
             if txtimeout:
@@ -354,10 +361,13 @@ class N1QLHelper():
             query = re.sub(r'(?<!\\)`', r'\\`', query)
             if "#primary" in query:
                 query = query.replace("'#primary'", '\\"#primary\\"')
+            # cbq_exec_wait: seconds to wait after starting cbq (default 10, as before);
+            # 0 skips it, since reading the output already waits for cbq to finish
+            exec_wait = float(self.input.param("cbq_exec_wait", 10)) if self.input else 10
             if not self.shell:
-                output = shell.execute_commands_inside(cmd, query, "", "", "", "", "")
+                output = shell.execute_commands_inside(cmd, query, "", "", "", "", "", exec_wait=exec_wait)
             else:
-                output = self.shell.execute_commands_inside(cmd, query, "", "", "", "", "")
+                output = self.shell.execute_commands_inside(cmd, query, "", "", "", "", "", exec_wait=exec_wait)
             output = output[output.find('{"requestID":'):]
             try:
                 output = output.replace("\x04", "")
@@ -455,7 +465,8 @@ class N1QLHelper():
             raise Exception(msg)
 
     def _verify_results_rqg(self, subquery, aggregate=False, n1ql_result=[], sql_result=[], hints=["a1"],
-                            aggregate_pushdown=False, window_function_test=False, delta=0, use_fts=False):
+                            aggregate_pushdown=False, window_function_test=False, delta=0, use_fts=False,
+                            order_by_keys=None, string_coerced_columns=False, sample_stat_function=False):
         new_n1ql_result = []
         keyspace = '_default'
         for result in n1ql_result:
@@ -468,7 +479,8 @@ class N1QLHelper():
         n1ql_result = new_n1ql_result
 
         if self._is_function_in_result(hints):
-            return self._verify_results_rqg_for_function(n1ql_result, sql_result, aggregate_pushdown=aggregate_pushdown)
+            return self._verify_results_rqg_for_function(n1ql_result, sql_result, aggregate_pushdown=aggregate_pushdown,
+                                                         sample_stat_function=sample_stat_function)
 
         check = self._check_sample(n1ql_result, hints)
         actual_result = n1ql_result
@@ -527,9 +539,89 @@ class N1QLHelper():
                     raise Exception(msg + "\n " + extra_msg)
         else:
             diffs = DeepDiff(actual_result, expected_result, ignore_order=True, ignore_numeric_type_changes=True, ignore_string_case=True)
+            if diffs and order_by_keys and self._same_order_by_keys(actual_result, expected_result, order_by_keys):
+                # ORDER BY on a non-unique key with LIMIT/OFFSET: rows that tie on the key can fill the
+                # page in any order, so both results are correct when the keys match position by position
+                self.log.info("-->rows differ only among ties on ORDER BY {0}, treated as equal: {1}".format(order_by_keys, diffs))
+                return
+            if diffs and string_coerced_columns:
+                # COALESCE/NVL/IFNULL over columns of different types gives MySQL a VARCHAR column, so it
+                # returns 19607561 as '19607561' and false as '0' while N1QL returns the typed value
+                as_mysql = self._as_mysql_strings(actual_result, expected_result)
+                if as_mysql is not None and not DeepDiff(as_mysql, expected_result, ignore_order=True,
+                                                         ignore_numeric_type_changes=True, ignore_string_case=True):
+                    self.log.info("-->values differ only by MySQL's string result for mixed types, treated as equal: {0}".format(diffs))
+                    return
+                # BOOLEAN mixed with INT gives MySQL a TINYINT/INT column: true/false come back as 1/0
+                as_ints = self._bools_as_mysql_ints(actual_result, expected_result)
+                if as_ints is not None and not DeepDiff(as_ints, expected_result, ignore_order=True,
+                                                        ignore_numeric_type_changes=True, ignore_string_case=True):
+                    self.log.info("-->values differ only by MySQL's 1/0 for booleans in mixed types, treated as equal: {0}".format(diffs))
+                    return
             if diffs:
                 self.log.info("-->actual vs expected diffs found:{}".format(diffs))
                 raise Exception("-->actual vs expected diffs found:{}".format(diffs))
+
+    @staticmethod
+    def _bools_as_mysql_ints(actual_result, expected_result):
+        """Copy of actual_result with true/false written as 1/0 in the columns where MySQL returned
+        no booleans at all. None if the rows are not flat objects."""
+        rows = actual_result + expected_result
+        if not all(isinstance(row, dict) for row in rows):
+            return None
+        keys = set(key for row in rows for key in row)
+        int_keys = set(key for key in keys
+                       if not any(isinstance(row.get(key), bool) for row in expected_result))
+        return [{key: (int(value) if key in int_keys and isinstance(value, bool) else value)
+                 for key, value in row.items()} for row in actual_result]
+
+    @staticmethod
+    def _as_mysql_strings(actual_result, expected_result):
+        """Copy of actual_result with the columns that MySQL returned as strings (every expected value a
+        string or NULL) written the way MySQL writes them: true/false as '1'/'0', numbers as text.
+        None if the rows are not flat objects."""
+        rows = actual_result + expected_result
+        if not all(isinstance(row, dict) for row in rows):
+            return None
+        keys = set(key for row in rows for key in row)
+        string_keys = [key for key in keys
+                       if any(isinstance(row.get(key), str) for row in expected_result)
+                       and all(row.get(key) is None or isinstance(row.get(key), str) for row in expected_result)]
+        def as_mysql(value):
+            if isinstance(value, bool):
+                return '1' if value else '0'
+            if isinstance(value, int):
+                return str(value)
+            if isinstance(value, float):
+                return str(int(value)) if value.is_integer() else str(value)
+            return value
+        return [dict(row, **{key: as_mysql(row[key]) for key in string_keys if key in row})
+                for row in actual_result]
+
+    _NO_FIELD = object()
+
+    def _find_field(self, row, key):
+        if isinstance(row, dict):
+            if key in row:
+                return row[key]
+            for value in row.values():
+                if isinstance(value, dict) and key in value:
+                    return value[key]
+        return self._NO_FIELD
+
+    def _same_order_by_keys(self, actual_result, expected_result, order_by_keys):
+        if len(actual_result) != len(expected_result):
+            return False
+        def keys_of(rows):
+            out = []
+            for row in rows:
+                values = [self._find_field(row, key) for key in order_by_keys]
+                if any(value is self._NO_FIELD for value in values):
+                    return None
+                out.append(values)
+            return out
+        actual_keys, expected_keys = keys_of(actual_result), keys_of(expected_result)
+        return actual_keys is not None and actual_keys == expected_keys
 
     def _sort_data(self, result):
         new_data = []
@@ -617,7 +709,8 @@ class N1QLHelper():
             return True
         return False
 
-    def _verify_results_rqg_for_function(self, n1ql_result=[], sql_result=[], hints=["a1"], aggregate_pushdown=False):
+    def _verify_results_rqg_for_function(self, n1ql_result=[], sql_result=[], hints=["a1"], aggregate_pushdown=False,
+                                         sample_stat_function=False):
         if not aggregate_pushdown:
             sql_result, n1ql_result = self._analyze_for_special_case_using_func(sql_result, n1ql_result)
         if len(sql_result) != len(n1ql_result):
@@ -629,9 +722,58 @@ class N1QLHelper():
         if len(sql_result) == 0 and len(n1ql_result) == 0:
             return
         diffs = DeepDiff(n1ql_result, sql_result, ignore_order=True, ignore_numeric_type_changes=True)
+        if diffs and sample_stat_function and self._diffs_single_value_sample_stat(diffs):
+            # N1QL VARIANCE/STDDEV of a single value is 0; MySQL/Postgres VAR_SAMP/STDDEV_SAMP is NULL.
+            self.log.info("-->single-value sample variance/stddev (N1QL 0 vs SQL NULL), treated as equal: {0}".format(diffs))
+            return
+        if diffs and self._diffs_within_rounding(diffs):
+            self.log.info("-->numeric differences within rounding, treated as equal: {0}".format(diffs))
+            return
         if diffs:
             self.log.info("-->actual vs expected diffs found:{0}".format(diffs))
             raise Exception("mismatch in results:{0}".format(diffs))
+
+    @staticmethod
+    def _is_number(value):
+        return isinstance(value, (int, float, Decimal)) and not isinstance(value, bool)
+
+    def _numbers_match(self, a, b):
+        """Aggregates are compared after N1QL floats are rounded to whole numbers, so a value that
+        falls on .5 (SUM of 2/3s) can round one way on N1QL and the other on SQL, and large float
+        results (VARIANCE ~1e15) can differ in the last digit. Integers on both sides must match exactly."""
+        if not (self._is_number(a) and self._is_number(b)):
+            return False
+        if math.isclose(float(a), float(b), rel_tol=1e-12, abs_tol=0.0):
+            return True
+        both_ints = isinstance(a, int) and isinstance(b, int)
+        return not both_ints and abs(float(a) - float(b)) <= 1
+
+    def _diffs_single_value_sample_stat(self, diffs):
+        if set(diffs.keys()) - {"values_changed", "type_changes", "iterable_item_added", "iterable_item_removed"}:
+            return False
+        # with ignore_order, several groups can show up as N1QL 0s removed and SQL NULLs added
+        added = list(diffs.get("iterable_item_added", {}).values())
+        removed = list(diffs.get("iterable_item_removed", {}).values())
+        if len(added) != len(removed) or any(v is not None for v in added) \
+                or any(not (self._is_number(v) and float(v) == 0) for v in removed):
+            return False
+        for kind in ("values_changed", "type_changes"):
+            for change in diffs.get(kind, {}).values():
+                old, new = change.get("old_value"), change.get("new_value")
+                if old == new or self._numbers_match(old, new):
+                    continue
+                if not (new is None and self._is_number(old) and float(old) == 0):
+                    return False
+        return True
+
+    def _diffs_within_rounding(self, diffs):
+        if set(diffs.keys()) - {"values_changed", "type_changes"}:
+            return False
+        for kind in ("values_changed", "type_changes"):
+            for change in diffs.get(kind, {}).values():
+                if not self._numbers_match(change.get("old_value"), change.get("new_value")):
+                    return False
+        return True
 
     def _convert_to_number(self, val):
         if not isinstance(val, str):
