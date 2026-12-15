@@ -34,7 +34,6 @@ from pytests.fts.fts_base import QUERY
 from pytests.security.ntonencryptionBase import ntonencryptionBase
 from pytests.security.x509_multiple_CA_util import x509main
 from scripts.install import InstallerJob
-from scripts import install_utils
 from builds.build_query import BuildQuery
 from query_tests_helper import QueryHelperTests
 from couchbase_helper.tuq_generators import JsonGenerator
@@ -558,6 +557,25 @@ class NewUpgradeBaseTest(BaseTestCase):
         shell.execute_command("rm -rf /var/lib/docker", debug=False)
         self.log.info("Removed docker from {0}".format(shell.ip))
 
+    @staticmethod
+    def _get_toybuild_repo(toybuild_upgrade_url, version):
+        """Return the toybuilds base URL (trailing slash, no build number).
+
+        - Accepts ".../toybuilds/" or ".../toybuilds/<build_number>/".
+        - Not imported from scripts.install_utils: it puts scripts/ on sys.path,
+          and scripts/rebalance.py then shadows the pytests/rebalance package.
+        """
+        repo = toybuild_upgrade_url.strip().rstrip('/')
+        try:
+            build_number = version.split('-')[1]
+        except IndexError:
+            build_number = None
+        if build_number and repo.endswith('/' + build_number):
+            repo = repo[:-len(build_number)]
+        else:
+            repo = repo + '/'
+        return repo
+
     def _get_build(self, server, version, remote, is_amazon=False, info=None):
         if info is None:
             info = remote.extract_remote_info()
@@ -569,7 +587,7 @@ class NewUpgradeBaseTest(BaseTestCase):
         # constructed exactly as usual but downloaded from the toybuild path.
         toybuild_upgrade_url = self.input.param('toybuild_upgrade_url', None)
         if toybuild_upgrade_url:
-            build_repo = install_utils.get_toybuild_repo(toybuild_upgrade_url, version)
+            build_repo = self._get_toybuild_repo(toybuild_upgrade_url, version)
             self.log.info("Using toybuild repo %s for upgrade version %s"
                           % (build_repo, version))
         elif version[:5] in CB_RELEASE_BUILDS.keys():
