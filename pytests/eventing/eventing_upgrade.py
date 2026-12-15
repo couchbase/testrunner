@@ -63,6 +63,13 @@ class EventingUpgrade(NewUpgradeBaseTest, EventingBaseTest):
         self.n1ql_collection_name = 'coll_0'
         self.gens_load = self.generate_docs(self.docs_per_day)
         self.upgrade_version = self.input.param("upgrade_version")
+        # MB-73422: True when the upgrade crosses the cluster compat 8.0 boundary (7.x -> 8.x).
+        #   - Only then does eventing mark the cluster unbalanced after the final upgrade
+        #     rebalance, if that rebalance still had an old node (old distribution path).
+        #   - Upgrades from 8.0+ never take the old path and stay balanced.
+        #   - Read here because self.initial_version is overwritten with upgrade_version
+        #     before the spare nodes are installed.
+        self.crosses_8_0_compat = int(str(self.initial_version).split('.')[0]) < 8
         #self.exported_handler_version = self.input.param("exported_handler_version", '6.6.1')
         self.enable_n2n_encryption_and_tls = self.input.param("enable_n2n_encryption_and_tls", False)
         self.is_encryption = self.input.param("is_encryption", False)
@@ -149,6 +156,7 @@ class EventingUpgrade(NewUpgradeBaseTest, EventingBaseTest):
         # Upgrade all nodes offline
         self._perform_offline_upgrade()
         self._verify_cluster_services_after_upgrade()
+        self._rebalance_if_unbalanced_after_offline_upgrade()
         # Post-upgrade infra
         self._enable_tls_if_configured()
         self._verify_pre_upgrade_handlers_survived()
@@ -1339,6 +1347,7 @@ class EventingUpgrade(NewUpgradeBaseTest, EventingBaseTest):
                               % (self.input.param("upgrade_version", ""), new_server.ip))
                 self.master = new_server
                 break
+        self._rebalance_after_full_upgrade(servers_in, "Regular rebalance upgrade")
 
     def online_upgrade_swap_rebalance(self, services=None):
         """Replace nodes one at a time via swap rebalance, swapping the master last."""
@@ -1359,6 +1368,8 @@ class EventingUpgrade(NewUpgradeBaseTest, EventingBaseTest):
             # Update active list: remove old, add new
             active_nodes.remove(self.servers[i])
             active_nodes.append(server_in)
+            self._wait_for_cluster_balanced_state(
+                expected=True, context="Swap upgrade: {0} -> {1}".format(self.servers[i].ip, server_in.ip))
             i += 1
         # Switch master to a new-version node BEFORE swapping the old master out.
         self._switch_master(servers_in[1])
@@ -1378,6 +1389,7 @@ class EventingUpgrade(NewUpgradeBaseTest, EventingBaseTest):
                 self._switch_master(node)
                 self.log.info("Swap rebalance complete — orchestrator is {0}".format(node.ip))
                 break
+        self._rebalance_after_full_upgrade(active_nodes, "Swap rebalance upgrade")
 
     def _get_otp_node(self, rest, server_ip):
         for node in rest.node_statuses():
@@ -1456,6 +1468,8 @@ class EventingUpgrade(NewUpgradeBaseTest, EventingBaseTest):
                                sleep_before_rebalance=self.rebalance_settle_time)
         active_nodes.remove(old_ftscbas)
         active_nodes.append(new_ftscbas)
+        self._wait_for_cluster_balanced_state(
+            expected=True, context="Failover upgrade: fts/cbas swapped")
 
         # --- Step 2: failover the eventing node ---
         log.info("Failover upgrade: {0} failover of eventing node {1}".format(
@@ -1475,9 +1489,13 @@ class EventingUpgrade(NewUpgradeBaseTest, EventingBaseTest):
         log.info("Failover upgrade: rebalance out failed eventing node {0}".format(old_eventing.ip))
         self._rebalance_eventing_retry(active_nodes, [], [old_eventing])
         active_nodes.remove(old_eventing)
+        self._wait_for_cluster_balanced_state(
+            expected=True, context="Failover upgrade: failed eventing node rebalanced out")
         log.info("Failover upgrade: rebalance in new-version eventing node {0}".format(new_eventing.ip))
         self._rebalance_eventing_retry(active_nodes, [new_eventing], [], services=[svc_eventing])
         active_nodes.append(new_eventing)
+        self._wait_for_cluster_balanced_state(
+            expected=True, context="Failover upgrade: new eventing node rebalanced in")
 
         # --- Step 4: swap the old master out last ---
         # Move the test's orchestrator handle off the old master before removing it.
@@ -1497,6 +1515,7 @@ class EventingUpgrade(NewUpgradeBaseTest, EventingBaseTest):
                 self._switch_master(node)
                 self.log.info("Failover upgrade complete — orchestrator is {0}".format(node.ip))
                 break
+        self._rebalance_after_full_upgrade(active_nodes, "Failover (out) upgrade")
 
     def online_upgrade_failover_in_place(self, recovery_type="delta", graceful=False):
         """Rolling in-place upgrade on the original nodes only (no spare nodes),
@@ -1571,6 +1590,98 @@ class EventingUpgrade(NewUpgradeBaseTest, EventingBaseTest):
         self.sleep(60, "Letting eventing auto-resume settle after add-back")
         self._rebalance_eventing_retry(active_nodes, [], [])
         log.info("In-place upgrade: {0} recovered on {1}".format(node.ip, self.upgrade_version))
+        # MB-73422: expect balanced after every node's recovery, including the last one.
+        #   - Mixed-mode rebalances (compat < 8.0) keep the cluster balanced.
+        #   - The last node is upgraded before it is added back, so its recovery rebalance
+        #     already runs at compat >= 8.0 (new distribution path); no extra rebalance needed.
+        self._wait_for_cluster_balanced_state(
+            expected=True, context="In-place upgrade: {0} recovered".format(node.ip))
+
+    def _wait_for_cluster_balanced_state(self, expected=True, context="", timeout=300, interval=10):
+        """Poll /pools/default until 'balanced' == expected, else fail.
+
+        MB-73422 background:
+          - Eventing allows lifecycle ops only when
+            lifeCycleAllowed && stateRecovered && !oldDistributionApplied;
+            otherwise they fail with ERR_MIXED_MODE.
+          - Rebalance at compat < 8.0 (old path): the master writes only keepNodes,
+            each node takes its own vbucket slice, oldDistributionApplied = true.
+          - Rebalance at compat >= 8.0 (new path): the master writes the full vbucket
+            map to VbucketTopologyID, oldDistributionApplied = false.
+          - On the compat bump to 8.0, markUnbalancedIfOldDistribution() marks the
+            cluster unbalanced (service_not_balanced) if oldDistributionApplied is
+            still true. Only a rebalance started at compat >= 8.0 clears it.
+
+        Expected states during a 7.x -> 8.x online upgrade:
+          - balanced after each node's upgrade (cluster still mixed mode),
+          - unbalanced once the last old node leaves (that rebalance ran on the old path),
+          - balanced again after one more rebalance at compat >= 8.0.
+        """
+        rest = RestConnection(self.master)
+        end = time.time() + timeout
+        pools = {}
+        while True:
+            try:
+                pools = rest.get_pools_default()
+            except Exception as e:
+                # e.g. non-JSON error body while the orchestrator settles after a rebalance
+                log.warning("[{0}] /pools/default request failed, retrying: {1}".format(context, e))
+                pools = {}
+            balanced = pools.get('balanced')
+            log.info("[{0}] /pools/default balanced={1} (expected {2}), servicesNeedRebalance={3}".format(
+                context, balanced, expected, pools.get('servicesNeedRebalance')))
+            if balanced == expected:
+                return pools
+            if time.time() >= end:
+                break
+            self.sleep(interval, "Waiting for cluster balanced={0} ({1})".format(expected, context))
+        self.fail("[{0}] cluster balanced did not become {1} within {2}s. balanced={3}, "
+                  "servicesNeedRebalance={4}".format(context, expected, timeout, pools.get('balanced'),
+                                                     pools.get('servicesNeedRebalance')))
+
+    def _rebalance_after_full_upgrade(self, nodes, context):
+        """MB-73422: extra rebalance after an upgrade whose final rebalance still had an old node.
+
+        7.x -> 8.x upgrade:
+          - The final upgrade rebalance ran at compat < 8.0 (old distribution path).
+          - Expect the cluster to turn unbalanced once compat is bumped to 8.0.
+          - Rebalance once more (no nodes in/out) at compat >= 8.0 to take the new path.
+          - Expect balanced; eventing lifecycle ops no longer fail with ERR_MIXED_MODE.
+
+        8.0+ -> higher upgrade:
+          - No compat 8.0 boundary is crossed, so just expect balanced; no extra rebalance.
+        """
+        if not self.crosses_8_0_compat:
+            self._wait_for_cluster_balanced_state(
+                expected=True, context="{0}: after last old node removed (8.x -> 8.x)".format(context))
+            return
+        self._wait_for_cluster_balanced_state(
+            expected=False, context="{0}: after last old node removed".format(context))
+        # cluster.rebalance() sends REST calls to the first server, so keep the master first.
+        ordered_nodes = [self.master] + [n for n in nodes if n.ip != self.master.ip]
+        log.info("{0}: rebalancing again at compat >= 8.0 to clear eventing old distribution".format(context))
+        self._rebalance_eventing_retry(ordered_nodes, [], [])
+        self._wait_for_cluster_balanced_state(
+            expected=True, context="{0}: after post-upgrade rebalance".format(context))
+
+    def _rebalance_if_unbalanced_after_offline_upgrade(self):
+        """MB-73422: offline upgrade check.
+
+          - Offline upgrade runs no rebalance on the new version, and the rebalances
+            done while forming the old cluster may have left eventing on the old path.
+          - If /pools/default shows the cluster unbalanced after the compat bump,
+            rebalance once (no nodes in/out) at compat >= 8.0.
+          - Either way, expect balanced before moving on to eventing lifecycle ops.
+        """
+        nodes = self.servers[:self.nodes_init]
+        pools = RestConnection(self.master).get_pools_default()
+        log.info("Offline upgrade: /pools/default balanced={0}, servicesNeedRebalance={1}".format(
+            pools.get('balanced'), pools.get('servicesNeedRebalance')))
+        if pools.get('balanced') is False:
+            log.info("Offline upgrade: cluster unbalanced after upgrade, rebalancing")
+            ordered_nodes = [self.master] + [n for n in nodes if n.ip != self.master.ip]
+            self._rebalance_eventing_retry(ordered_nodes, [], [])
+        self._wait_for_cluster_balanced_state(expected=True, context="offline upgrade")
 
     def _switch_master(self, server):
         """Point self.master and REST connections to a new orchestrator node."""
