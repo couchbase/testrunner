@@ -75,6 +75,41 @@ class QuerySubqueryTests(QueryTests):
         if diffs:
             self.assertTrue(False, diffs)
 
+    def test_correlated_not_exists_keeps_null_and_missing_outer_keys(self):
+        """
+        NOT EXISTS (... r.k = l.k) is true for outer docs whose k is NULL or MISSING.
+        With an index on l.k the planner must not scan it with the EXISTS-implied span k > null.
+        """
+        bucket = self.buckets[0].name
+        try:
+            jl = self._create_collection_and_wait(bucket, "jl3")
+            jr = self._create_collection_and_wait(bucket, "jr3")
+            self.run_cbq_query(f"CREATE PRIMARY INDEX ON {jl}")
+            self.run_cbq_query(f"CREATE PRIMARY INDEX ON {jr}")
+            self.run_cbq_query(f"CREATE INDEX lx_k ON {jl}(k)")
+            self._wait_for_index_online('jl3', 'lx_k')
+            self.run_cbq_query(f'INSERT INTO {jl} (KEY, VALUE) VALUES ("l1", {{"k": 1}}), '
+                               f'("l2", {{"k": null}}), ("l3", {{"x": 0}})')
+            self.run_cbq_query(f'INSERT INTO {jr} (KEY, VALUE) VALUES ("r1", {{"k": 1}})')
+
+            params = {'scan_consistency': 'request_plus'}
+            checks = [
+                ('SELECT RAW META(l).id FROM {jl} AS l {hint} WHERE NOT EXISTS '
+                 '(SELECT 1 FROM {jr} AS r WHERE r.k = l.k) ORDER BY META(l).id', ["l2", "l3"]),
+                ('SELECT RAW COUNT(*) FROM {jl} AS l {hint} WHERE NOT EXISTS '
+                 '(SELECT 1 FROM {jr} AS r WHERE r.k = l.k)', [2]),
+                ('SELECT RAW META(l).id FROM {jl} AS l {hint} WHERE EXISTS '
+                 '(SELECT 1 FROM {jr} AS r WHERE r.k = l.k) ORDER BY META(l).id', ["l1"]),
+            ]
+            for template, expected in checks:
+                for hint in ["", "USE INDEX (`#primary`)"]:
+                    query = template.format(jl=jl, jr=jr, hint=hint)
+                    rows = self.run_cbq_query(query, query_params=params)['results']
+                    self.assertEqual(rows, expected, f"{query} returned {rows}, expected {expected}")
+        finally:
+            self.run_cbq_query(f"DROP COLLECTION `{bucket}`._default.jl3 IF EXISTS")
+            self.run_cbq_query(f"DROP COLLECTION `{bucket}`._default.jr3 IF EXISTS")
+
     ''' When a cte is killed, the subquery it runs should also be killed'''
     def test_cte_subquery_cancel(self):
         self.run_cbq_query('CREATE INDEX ix1 ON default(c1)')

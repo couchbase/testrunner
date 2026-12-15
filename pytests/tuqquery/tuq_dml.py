@@ -1530,3 +1530,29 @@ class DMLQueryTests(QueryTests):
             error = self.process_CBQE(ex)
             self.assertEqual(error['code'], error_code)
             self.assertEqual(error['msg'], error_message)
+
+    def test_early_projection_subdoc_fetch_binary_doc_fields_missing(self):
+        """
+        With sub-doc fetch for early projection (n1ql_feat_ctrl bit 0x20000 set per request), projected
+        fields of a non-JSON document must be MISSING, as with full get, not 0-byte binary values.
+        """
+        try:
+            shell = RemoteMachineShellConnection(self.master)
+            shell.execute_command(f"{self.path}/cbc create -u {self.master.rest_username} "
+                                  f"-P {self.master.rest_password} -U 'couchbase://localhost/default' "
+                                  f"text_doc -V 'plain text, not JSON'")
+            shell.disconnect()
+            self.run_cbq_query('UPSERT INTO default (KEY, VALUE) VALUES ("json_doc", {"name": "n1", "street": "s1"})')
+            self.assertEqual(self.run_cbq_query('SELECT RAW IS_BINARY(d) FROM default d USE KEYS "text_doc"')
+                             ['results'], [True], "text_doc was not stored as a binary document")
+            query = 'SELECT d.name, d.street FROM default d USE KEYS "{0}"'
+            plan = json.dumps(self.run_cbq_query("EXPLAIN " + query.format("json_doc"))['results'])
+            self.assertIn('early_projection', plan, f"Fetch has no early_projection: {plan}")
+            for feat_ctrl in [None, 131072]:
+                params = {'n1ql_feat_ctrl': feat_ctrl} if feat_ctrl else {}
+                for key, expected in [("json_doc", [{"name": "n1", "street": "s1"}]), ("text_doc", [{}])]:
+                    rows = self.run_cbq_query(query.format(key), query_params=params)['results']
+                    self.assertEqual(rows, expected, f"n1ql_feat_ctrl={feat_ctrl} key={key}: got {rows}, "
+                                                     f"expected {expected}")
+        finally:
+            self.run_cbq_query('DELETE FROM default USE KEYS ["json_doc", "text_doc"]')
