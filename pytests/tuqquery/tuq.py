@@ -2914,6 +2914,17 @@ class QueryTests(BaseTestCase):
                 self.log.warning("-->deferred index {0} on bucket:{1} did not come online: {2}".format(
                     index['name'], index['bucket'], ex))
 
+    def _create_collection_and_wait(self, bucket, collection, scope="_default", timeout=60):
+        self.run_cbq_query(f"CREATE COLLECTION `{bucket}`.`{scope}`.`{collection}` IF NOT EXISTS")
+        end_time = time.time() + timeout
+        while time.time() < end_time:
+            res = self.run_cbq_query(f'SELECT RAW 1 FROM system:keyspaces WHERE `bucket` = "{bucket}" '
+                                     f'AND `scope` = "{scope}" AND name = "{collection}"')
+            if res['results']:
+                return f"`{bucket}`.`{scope}`.`{collection}`"
+            self.sleep(2, f"waiting for collection {collection}")
+        self.fail(f"collection {bucket}.{scope}.{collection} not visible after {timeout}s")
+
     def _wait_for_index_online(self, bucket, index_name, timeout=600, build_deferred=False):
         end_time = time.time() + timeout
         while time.time() < end_time:

@@ -2505,6 +2505,47 @@ class QueriesIndexTests(QueryTests):
                         pass  # Index may not exist
                     self.assertFalse(self._is_index_in_list(bucket, idx), "Index is in list")
 
+    def test_group_by_meta_id_with_equality_filter_on_index_key(self):
+        """
+        Equality/IN filter on an index key with GROUP BY META().id must not push a full
+        group aggregation to the indexer (5000: Requested Partial Aggr false Not Supported).
+        """
+        bucket = self.buckets[0].name
+        try:
+            ks = self._create_collection_and_wait(bucket, "c6")
+            self.run_cbq_query(f"CREATE PRIMARY INDEX ON {ks}")
+            self.run_cbq_query(f"CREATE INDEX ix_b ON {ks}(b)")
+            self._wait_for_index_online('c6', 'ix_b')
+            self.run_cbq_query(f'INSERT INTO {ks} (KEY, VALUE) VALUES ("k1", {{"b": 0}}), ("k2", {{"b": 1}})')
+
+            params = {'scan_consistency': 'request_plus'}
+            checks = [
+                ('SELECT META(t).id AS k, COUNT(*) AS n FROM {ks} AS t {hint} WHERE t.b = 0 GROUP BY META(t).id',
+                 [{"k": "k1", "n": 1}]),
+                ('SELECT META(t).id AS k, COUNT(*) AS n FROM {ks} AS t {hint} WHERE t.b IN [0] GROUP BY META(t).id',
+                 [{"k": "k1", "n": 1}]),
+                ('SELECT META(t).id AS k, MIN(t.b) AS n FROM {ks} AS t {hint} WHERE t.b = 0 GROUP BY META(t).id',
+                 [{"k": "k1", "n": 0}]),
+                ('SELECT META(t).id AS k, COUNT(DISTINCT t.b) AS n FROM {ks} AS t {hint} '
+                 'WHERE t.b = 1 GROUP BY META(t).id', [{"k": "k2", "n": 1}]),
+                ('SELECT META(t).id AS k, SUM(t.b) AS n FROM {ks} AS t {hint} '
+                 'WHERE t.b = 1 GROUP BY t.b, META(t).id', [{"k": "k2", "n": 1}]),
+                ('SELECT META(t).id AS k, COUNT(*) AS n FROM {ks} AS t {hint} WHERE t.b = 5 GROUP BY META(t).id',
+                 []),
+                # controls that worked before the fix
+                ('SELECT META(t).id AS k, COUNT(*) AS n FROM {ks} AS t {hint} '
+                 'WHERE t.b > -1 GROUP BY META(t).id ORDER BY k', [{"k": "k1", "n": 1}, {"k": "k2", "n": 1}]),
+                ('SELECT t.b AS k, COUNT(*) AS n FROM {ks} AS t {hint} WHERE t.b = 0 GROUP BY t.b',
+                 [{"k": 0, "n": 1}]),
+            ]
+            for template, expected in checks:
+                for hint in ["", "USE INDEX (`#primary`)"]:
+                    query = template.format(ks=ks, hint=hint)
+                    rows = self.run_cbq_query(query, query_params=params)['results']
+                    self.assertEqual(rows, expected, f"{query} returned {rows}, expected {expected}")
+        finally:
+            self.run_cbq_query(f"DROP COLLECTION `{bucket}`._default.c6 IF EXISTS")
+
     def test_nested_attr_index(self):
         self.fail_if_no_buckets()
         for bucket in self.buckets:
