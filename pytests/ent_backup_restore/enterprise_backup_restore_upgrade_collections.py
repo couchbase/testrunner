@@ -270,7 +270,10 @@ class EnterpriseBackupRestoreUpgradeCollectionsTest(EnterpriseBackupRestoreBase,
         extra_nodes = [] if backup_host.ip in [n.ip for n in cluster_nodes] \
             else [backup_host]
 
-        self._install(self.servers + extra_nodes)
+        # The backup host is often servers[2]: install it once. Two installer threads on one
+        # node kill each other's dpkg and can leave it with no binaries for the rest of the run
+        server_ips = [s.ip for s in self.servers]
+        self._install(self.servers + [n for n in extra_nodes if n.ip not in server_ips])
         for server in cluster_nodes:
             if not RestHelper(RestConnection(server)).is_ns_server_running(60):
                 self.fail("ns_server is not running on {0}".format(server.ip))
