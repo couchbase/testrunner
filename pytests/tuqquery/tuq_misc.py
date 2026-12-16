@@ -2,6 +2,7 @@ from .tuq import QueryTests
 import threading
 import time
 import json
+import requests
 from membase.api.exception import CBQError
 
 
@@ -560,3 +561,110 @@ class QueryMiscTests(QueryTests):
                 error = self.process_CBQE(ex)
                 self.assertEqual(error['code'], 3000)
                 self.assertEqual(error['msg'],  f"syntax error - line 1, column 15, near 'select * from ', at: {keyword} (reserved word)")
+
+    def _get_admin_log(self, file_name, username, password, stream=False):
+        endpoint = "stream/" + file_name if stream else file_name
+        url = "http://%s:%s/admin/log/%s" % (self.master.ip, self.n1ql_port, endpoint)
+        with requests.get(url, auth=(username, password), stream=True, timeout=30) as response:
+            # stream mode tails the file forever, so only read the first chunk
+            body = next(response.iter_content(chunk_size=4096), b"").decode("utf-8", errors="replace")
+            self.log.info("GET %s as %s -> %s: %s" % (url, username, response.status_code, body[:200]))
+            return response.status_code, body
+
+    def test_admin_log_requires_log_read_privilege(self):
+        """/admin/log must need cluster.admin.logs!read and only serve query's own log files"""
+        users = {"log_catalog_user": "query_system_catalog",
+                 "log_ro_admin_user": "ro_admin",
+                 "log_select_user": "query_select[*]",
+                 "log_cluster_admin_user": "cluster_admin"}
+        password = "password"
+        try:
+            for user, role in users.items():
+                self.rest.add_set_builtin_user(user, "name=%s&roles=%s&password=%s" % (user, role, password))
+
+            # the catalog user can read system catalog but not user data
+            self.run_cbq_query("SELECT * FROM system:keyspaces", username="log_catalog_user", password=password)
+            with self.assertRaises(CBQError):
+                self.run_cbq_query("SELECT * FROM %s LIMIT 1" % self.query_bucket,
+                                   username="log_catalog_user", password=password)
+
+            for user, file_name, stream in [("log_catalog_user", "query.log", False),
+                                            ("log_catalog_user", "query.log", True),
+                                            ("log_catalog_user", "debug.log", False),
+                                            ("log_ro_admin_user", "query.log", False),
+                                            ("log_select_user", "query.log", False)]:
+                status, body = self._get_admin_log(file_name, user, password, stream=stream)
+                self.assertIn(status, [401, 403], "%s read %s (stream=%s) without log read privilege: %s"
+                              % (user, file_name, stream, body[:200]))
+                self.assertIn("read log files", body)
+
+            for user, user_password in [("log_cluster_admin_user", password),
+                                        (self.rest.username, self.rest.password)]:
+                status, body = self._get_admin_log("query.log", user, user_password)
+                self.assertEqual(status, 200, "%s could not read query.log: %s" % (user, body[:200]))
+                self.assertTrue(body, "%s got an empty query.log" % user)
+
+            # even a log reader only gets query's own log files
+            for file_name in ["debug.log", "memcached.log.000000.txt", "babysitter.log", "QUERY.LOG", "query.logx"]:
+                status, body = self._get_admin_log(file_name, self.rest.username, self.rest.password)
+                self.assertEqual(status, 403, "admin read non-query log %s: %s" % (file_name, body[:200]))
+                self.assertIn("non-query log file", body)
+
+            status, body = self._get_admin_log("query.log.999", self.rest.username, self.rest.password)
+            self.assertEqual(status, 404, "missing query log rotation did not return 404: %s" % body[:200])
+        finally:
+            for user in users:
+                try:
+                    self.rest.delete_builtin_user(user)
+                except Exception as e:
+                    self.log.info("Could not delete user %s: %s" % (user, e))
+
+    def _run_use_keys_count_loop(self, query, end_time, responses):
+        url = "http://%s:%s/query/service" % (self.master.ip, self.n1ql_port)
+        while time.time() < end_time:
+            try:
+                response = requests.post(url, data={"statement": query, "timeout": "60s"},
+                                         auth=(self.rest.username, self.rest.password), timeout=70).json()
+            except Exception as e:
+                responses.append({"status": "request_error", "errors": [{"msg": str(e)}]})
+                continue
+            responses.append(response)
+
+    def test_use_keys_fetch_complete_during_memcached_restart(self):
+        """Fetches running while memcached restarts must return every document or fail, never succeed short"""
+        num_docs = self.input.param("num_docs", 2400)
+        num_clients = self.input.param("num_clients", 6)
+        num_kills = self.input.param("memcached_kills", 3)
+        kill_interval = self.input.param("kill_interval", 20)
+        self.run_cbq_query('DELETE FROM %s WHERE META().id LIKE "k%%"' % self.query_bucket)
+        self.run_cbq_query('INSERT INTO %s (KEY k, VALUE v) SELECT "k" || LPAD(TO_STR(i), 5, "0") AS k, '
+                           '{"a": i} AS v FROM ARRAY_RANGE(0, %s) AS i' % (self.query_bucket, num_docs))
+        query = ('SELECT RAW COUNT(1) FROM %s d USE KEYS ARRAY "k" || LPAD(TO_STR(i), 5, "0") '
+                 'FOR i IN ARRAY_RANGE(0, %s) END' % (self.query_bucket, num_docs))
+        self.assertEqual(self.run_cbq_query(query)["results"], [num_docs])
+
+        responses = []
+        end_time = time.time() + 10 + num_kills * kill_interval + 10
+        threads = [threading.Thread(target=self._run_use_keys_count_loop, args=(query, end_time, responses))
+                   for _ in range(num_clients)]
+        for thread in threads:
+            thread.start()
+        self.sleep(10, "Let the fetch loops run before killing memcached")
+        for i in range(num_kills):
+            self.log.info("Killing memcached %s/%s" % (i + 1, num_kills))
+            self.shell.kill_memcached()
+            self.sleep(kill_interval, "Wait for the bucket to load again")
+        for thread in threads:
+            thread.join()
+
+        short = [r for r in responses if r.get("status") == "success" and r.get("results") != [num_docs]]
+        failed = [r for r in responses if r.get("status") != "success"]
+        complete = len(responses) - len(short) - len(failed)
+        self.log.info("%s queries: %s complete, %s failed, %s short with status success"
+                      % (len(responses), complete, len(failed), len(short)))
+        for r in failed[:10]:
+            self.log.info("Failed: %s %s" % (r.get("status"), (r.get("errors") or [{}])[0].get("msg", "")[:200]))
+        self.assertEqual(short, [], "Queries returned success with documents missing: %s"
+                         % [r.get("results") for r in short])
+        self.assertTrue(complete, "No query completed")
+        self.assertEqual(self.run_cbq_query(query)["results"], [num_docs])
