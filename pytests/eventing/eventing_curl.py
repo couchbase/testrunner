@@ -215,17 +215,22 @@ class EventingCurl(EventingBaseTest):
             self.undeploy_and_delete_function(body)
 
         def test_bad_ssl_cert(self):
-            self.load(self.gens_load, buckets=self.src_bucket, flag=self.item_flag, verify_data=False,
+            # Every mutation makes an external HTTPS call, so load only num_docs docs
+            # (gens_load holds 2016 generators of docs_per_day docs each).
+            num_docs = self.input.param("num_docs", 150)
+            gens_load = self.gens_load[:max(1, num_docs // self.docs_per_day)]
+            expected_docs = len(gens_load) * self.docs_per_day
+            self.load(gens_load, buckets=self.src_bucket, flag=self.item_flag, verify_data=False,
                       batch_size=self.batch_size)
             body = self.create_save_function_body(self.function_name, "handler_code/curl/bad_ssl_cert.js",validate_ssl=True)
             self.deploy_function(body)
             # Wait for eventing to catch up with all the create mutations and verify results
-            self.verify_eventing_results(self.function_name, self.docs_per_day * 2016, skip_stats_validation=True,
-                                         timeout=3600)
+            self.verify_eventing_results(self.function_name, expected_docs, skip_stats_validation=True,
+                                         timeout=1200)
             # delete json documents
-            self.load(self.gens_load, buckets=self.src_bucket, flag=self.item_flag, verify_data=False,
+            self.load(gens_load, buckets=self.src_bucket, flag=self.item_flag, verify_data=False,
                       batch_size=self.batch_size, op_type='delete')
-            self.verify_eventing_results(self.function_name, 0, skip_stats_validation=True, timeout=3600)
+            self.verify_eventing_results(self.function_name, 0, skip_stats_validation=True, timeout=1200)
             self.undeploy_and_delete_function(body)
 
         def test_curl_restrict_access_to_diag_eval_endpoint_via_eventing(self):
