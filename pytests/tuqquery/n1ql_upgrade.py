@@ -1,4 +1,5 @@
 import threading
+from types import SimpleNamespace
 from .tuq import QueryTests
 from upgrade.newupgradebasetest import NewUpgradeBaseTest
 from .flex_index_phase1 import FlexIndexTests
@@ -536,18 +537,29 @@ class QueriesUpgradeTests(QueryTests, NewUpgradeBaseTest):
         else:
             self.fail("FAIL: (N1QL) invalid phase: {0}".format(phase))
 
+    def _initial_major_version(self):
+        try:
+            return int(str(self.initial_version).split(".")[0])
+        except (TypeError, ValueError):
+            return 0
+
     def run_flex_index_upgrade_test(self, phase):
         ft_object = FlexIndexTests()
         ft_object.init_flex_object(self)
         flex_query_list = ["select meta().id from default {0} where name = 'employee-6'"]
         if phase == "pre-upgrade":
             self.log.info("running pre-upgrade test for flex index")
+            # The index is created on the initial version; FTS before 8.0 does not accept scoring_model
             self.create_fts_index(
-                name="default_index", source_name="default", doc_count=2016, index_storage_type=self.fts_index_type)
+                name="default_index", source_name="default", doc_count=2016, index_storage_type=self.fts_index_type,
+                drop_scoring_model=self._initial_major_version() < 8)
         elif phase == "mixed-mode":
             self.log.info("running mixed-mode test for flex index")
         elif phase == "post-upgrade":
             self.log.info("running post-upgrade test for flex index")
+            # run_query_and_validate checks the plan against ft_object.fts_index.name. ft_object is
+            # created fresh for each phase, so point it at the FTS index made in pre-upgrade.
+            ft_object.fts_index = SimpleNamespace(name="default_index")
             failed_to_run_query, not_found_index_in_response, result_mismatch = ft_object.run_query_and_validate(flex_query_list)
             if failed_to_run_query or not_found_index_in_response or result_mismatch:
                 self.fail("Found queries not runnable: {0} or required index not found in the query resonse: {1} "
@@ -730,9 +742,21 @@ class QueriesUpgradeTests(QueryTests, NewUpgradeBaseTest):
                 histogram = self.run_cbq_query(query="select `bucket`, `scope`, `collection`, `histogramKey` from `travel-sample`.`_system`.`_query` data WHERE type = 'histogram' and `scope` = '_default' and `collection` = '_default'")
             else:
                 histogram = self.run_cbq_query(query="select `bucket`, `scope`, `collection`, `histogramKey` from `N1QL_SYSTEM_BUCKET`.`N1QL_SYSTEM_SCOPE`.`N1QL_CBO_STATS` data WHERE type = 'histogram'")
-            diffs = DeepDiff(histogram['results'],histogram_expected, ignore_order=True)
-            if diffs:
-                self.assertTrue(False, diffs)
+            if phase == "post-upgrade":
+                # Stats on travel-sample's own index keys (def_faa, def_icao, ...) can also be
+                # present, depending on the source version, so check that nothing expected is
+                # missing instead of comparing the exact list.
+                actual_keys = {(h.get('scope'), h.get('collection'), h.get('histogramKey')) for h in histogram['results']}
+                expected_keys = {(h.get('scope'), h.get('collection'), h.get('histogramKey')) for h in histogram_expected}
+                missing = expected_keys - actual_keys
+                extra = actual_keys - expected_keys
+                if extra:
+                    self.log.info(f"Additional histograms present after upgrade: {sorted(extra)}")
+                self.assertFalse(missing, f"Histograms missing after upgrade: {sorted(missing)}")
+            else:
+                diffs = DeepDiff(histogram['results'],histogram_expected, ignore_order=True)
+                if diffs:
+                    self.assertTrue(False, diffs)
         except Exception as e:
             self.log.error(f"Update statistics failed: {e}")
             self.fail()
@@ -921,16 +945,18 @@ class QueriesUpgradeTests(QueryTests, NewUpgradeBaseTest):
             try:
                 if phase == "post-upgrade":
                     if scoping == "global_scoped":
-                        self.run_cbq_query("DROP FUNCTION default:default._default.nestedjslibrarygs")
                         self.run_cbq_query("DROP FUNCTION nestedinlinegs3")
+                        self.run_cbq_query("DROP FUNCTION default:`travel-sample`.inventory.nestedjslibrarygs")
                     elif scoping == "scoped_scoped":
-                        self.run_cbq_query("DROP FUNCTION default:default._default.nestedjslibraryss")
-                        self.run_cbq_query("DROP FUNCTION default:default._default.nestedinliness3")
+                        self.run_cbq_query("DROP FUNCTION default:`travel-sample`.inventory.nestedinliness3")
+                        self.run_cbq_query("DROP FUNCTION default:`travel-sample`.inventory.nestedjslibraryss")
                     else:
-                        self.run_cbq_query("DROP FUNCTION nestedjslibrarygg")
                         self.run_cbq_query("DROP FUNCTION nestedinlinegg3")
-                    self.log.info("Delete n1ql library")
-                    self.delete_library("n1ql2")
+                        self.run_cbq_query("DROP FUNCTION nestedjslibrarygg")
+                    # n1ql2 is shared by all three scopings; scoped_scoped runs last.
+                    if scoping == "scoped_scoped":
+                        self.log.info("Delete n1ql library")
+                        self.delete_library("n1ql2")
             except Exception as e:
                 self.log.error(str(e))
 
@@ -968,14 +994,13 @@ class QueriesUpgradeTests(QueryTests, NewUpgradeBaseTest):
         finally:
             try:
                 if phase == "post-upgrade":
+                    # nestedjsinlinegg/gs/ss are also used by run_test_udf_js_inline_nested_js_inline,
+                    # which runs later and drops them itself; drop only this test's own functions.
                     if scoping == "global_scoped":
-                        self.run_cbq_query("DROP FUNCTION default._default.nestedjsinlinegs")
                         self.run_cbq_query("DROP FUNCTION nestedinlinegs2")
                     elif scoping == "scoped_scoped":
-                        self.run_cbq_query("DROP FUNCTION default._default.nestedjsinliness")
                         self.run_cbq_query("DROP FUNCTION default._default.nestedinliness2")
                     else:
-                        self.run_cbq_query("DROP FUNCTION nestedjsinlinegg")
                         self.run_cbq_query("DROP FUNCTION nestedinlinegg2")
             except Exception as e:
                 self.log.error(str(e))
@@ -1052,8 +1077,11 @@ class QueriesUpgradeTests(QueryTests, NewUpgradeBaseTest):
                 else:
                     results_execute = self.run_cbq_query("EXECUTE FUNCTION nestedjsinlinegg3(10,20,30)")
                     results_select = self.run_cbq_query("SELECT nestedjsinlinegg3(10,20,30)")
-                self.assertEqual(results_execute['results'], [[[20]]])
-                self.assertEqual(results_select['results'], [{'$1': [[20]]}])
+                # The inner JS function returns the scalar 20, so SELECT RAW gives [20]
+                # and the outer function returns that list: one level less nesting than
+                # run_test_udf_js_inline_nested_inline, whose inner function returns a list.
+                self.assertEqual(results_execute['results'], [[20]])
+                self.assertEqual(results_select['results'], [{'$1': [20]}])
         except Exception as e:
             self.log.error(str(e))
             self.fail()
@@ -1061,8 +1089,8 @@ class QueriesUpgradeTests(QueryTests, NewUpgradeBaseTest):
             try:
                 if phase == "post-upgrade":
                     if scoping == "global_scoped":
-                        self.run_cbq_query("DROP FUNCTION default._default.nestedjsinlinegs3")
-                        self.run_cbq_query("DROP FUNCTION nestedjsinlinegs")
+                        self.run_cbq_query("DROP FUNCTION nestedjsinlinegs3")
+                        self.run_cbq_query("DROP FUNCTION default._default.nestedjsinlinegs")
                     elif scoping == "scoped_scoped":
                         self.run_cbq_query("DROP FUNCTION default._default.nestedjsinliness3")
                         self.run_cbq_query("DROP FUNCTION default._default.nestedjsinliness")
@@ -1142,8 +1170,10 @@ class QueriesUpgradeTests(QueryTests, NewUpgradeBaseTest):
                     else:
                         self.run_cbq_query("DROP FUNCTION nestedjslibrarygg2")
                         self.run_cbq_query("DROP FUNCTION nestedinlinegglibrary")
-                    self.log.info("Delete n1ql library")
-                    self.delete_library("n1ql3")
+                    # n1ql3 is shared by all three scopings; scoped_scoped runs last.
+                    if scoping == "scoped_scoped":
+                        self.log.info("Delete n1ql library")
+                        self.delete_library("n1ql3")
             except Exception as e:
                 self.log.error(str(e))
 
@@ -1688,7 +1718,9 @@ class QueriesUpgradeTests(QueryTests, NewUpgradeBaseTest):
         udf = "CREATE OR REPLACE FUNCTION `travel-sample`.inventory.jsudf3(a,b,c) LANGUAGE JAVASCRIPT as 'function jsudf3(a,b,c) { return a+b+c-40; }'"
         prepare_query = "prepare p1udf FROM SELECT `travel-sample`.inventory.jsudf3(10,20,30)"
         execute_query = "execute p1udf"
-        expected_result = [{'$1': [20]}]
+        # jsudf3 is an inline JS function returning a scalar (10+20+30-40),
+        # so the projected value is 20, not [20] ([20] is only for SELECT RAW UDFs).
+        expected_result = [{'$1': 20}]
         if phase == "pre-upgrade":
             self.run_cbq_query(query=udf)
             self.run_cbq_query(query=prepare_query)
@@ -1725,6 +1757,16 @@ class QueriesUpgradeTests(QueryTests, NewUpgradeBaseTest):
         finally:
             if phase =="post-upgrade":
                 self.run_cbq_query(query="UPDATE STATISTICS FOR `travel-sample` DELETE ALL")
+
+    def _assert_system_list_contains(self, actual, expected, label):
+        # Newer releases add system keyspaces (8.5: system:catalogs, system:settings, ...),
+        # so the upgrade check is that none of the known ones is lost.
+        actual = actual or []
+        missing = sorted(set(expected) - set(actual))
+        extra = sorted(set(actual) - set(expected))
+        if extra:
+            self.log.info(f"{label}: new entries after upgrade: {extra}")
+        self.assertFalse(missing, f"{label}: entries missing after upgrade: {missing}")
 
     def run_test_system_tables(self):
         query_keyspaces_info = "select * from system:keyspaces_info where id = 'travel-sample'"
@@ -1772,7 +1814,7 @@ class QueriesUpgradeTests(QueryTests, NewUpgradeBaseTest):
         ]
         results = self.run_cbq_query(query=query_all_keyspaces)
         all_keyspaces = results['results'][0]['$1']
-        self.assertEqual(all_keyspaces, system_keyspaces)
+        self._assert_system_list_contains(all_keyspaces, system_keyspaces, "system:all_keyspaces")
 
         query_all_indexes = "select array_agg(distinct keyspace_id) from system:all_indexes where all_indexes.`namespace_id` = '#system'"
         system_all_indexes = [
@@ -1814,7 +1856,7 @@ class QueriesUpgradeTests(QueryTests, NewUpgradeBaseTest):
         ]
         results = self.run_cbq_query(query=query_all_indexes)
         all_indexes = results['results'][0]['$1']
-        self.assertEqual(all_indexes, system_all_indexes)
+        self._assert_system_list_contains(all_indexes, system_all_indexes, "system:all_indexes")
 
         query_all_keyspaces_info = "select array_agg(id) from system:all_keyspaces_info where all_keyspaces_info.datastore_id = 'system'"
         system_keyspaces_info = [
@@ -1856,7 +1898,7 @@ class QueriesUpgradeTests(QueryTests, NewUpgradeBaseTest):
         ]
         results = self.run_cbq_query(query=query_all_keyspaces_info)
         all_keyspaces_info = results['results'][0]['$1']
-        self.assertEqual(all_keyspaces_info, system_keyspaces_info)
+        self._assert_system_list_contains(all_keyspaces_info, system_keyspaces_info, "system:all_keyspaces_info")
 
     def run_test_sequences(self,phase):
         sequence_name = "seq_default_option"

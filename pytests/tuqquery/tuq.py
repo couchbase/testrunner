@@ -615,7 +615,8 @@ class QueryTests(BaseTestCase):
     def create_fts_index(self, name, source_type='couchbase',
                          source_name=None, index_type='fulltext-index',
                          index_params=None, plan_params=None,
-                         source_params=None, source_uuid=None, doc_count=1000, index_storage_type=None, cbcluster=None):
+                         source_params=None, source_uuid=None, doc_count=1000, index_storage_type=None, cbcluster=None,
+                         drop_scoring_model=False):
         """Create fts index/alias
         @param node: Node on which index is created
         @param name: name of the index/alias
@@ -679,6 +680,15 @@ class QueryTests(BaseTestCase):
             self.dataset,
             index_storage_type
         )
+        if drop_scoring_model and index_type == 'fulltext-index':
+            # FTS before 8.0 rejects the whole index when the mapping has "scoring_model"
+            # ("index mapping contains invalid keys: [scoring_model]"), which fts_base adds by default.
+            # Copy first: the params are fts_base's shared default mapping, so removing the key in
+            # place would also drop it from every index created later in the run.
+            params = copy.deepcopy(fts_index.index_definition.get('params', {}))
+            if isinstance(params.get('mapping'), dict):
+                params['mapping'].pop('scoring_model', None)
+            fts_index.index_definition['params'] = params
         fts_index.create()
 
         self.wait_for_fts_indexing_complete(fts_index, doc_count)
