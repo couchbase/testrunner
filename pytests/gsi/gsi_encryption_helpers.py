@@ -126,7 +126,7 @@ class GSIEncryptionHelpers:
             + "\n".join(lines)
         )
 
-    def verify_file_encryption_magic_bytes(self, node, file_path):
+    def verify_file_encryption_magic_bytes(self, node, file_path, shell=None):
         """
         Verify magic bytes at start of encrypted file.
         
@@ -137,12 +137,13 @@ class GSIEncryptionHelpers:
         Args:
             node: Server object to check
             file_path: Absolute path to file to verify
+            shell: Optional open connection to node (see get_file_header_text)
             
         Returns:
             tuple: (is_encrypted: bool, details: str)
         """
         header_read, actual, printable = self.get_file_header_text(
-            node, file_path, bytes_to_read=64
+            node, file_path, bytes_to_read=64, shell=shell
         )
         if header_read:
             if self.ENCRYPTION_MAGIC_BYTES in actual:
@@ -150,7 +151,7 @@ class GSIEncryptionHelpers:
             return False, printable
         return False, printable
 
-    def get_file_header_text(self, node, file_path, bytes_to_read=512):
+    def get_file_header_text(self, node, file_path, bytes_to_read=512, shell=None):
         """
         Read a file header and return decoded and printable variants.
 
@@ -158,11 +159,15 @@ class GSIEncryptionHelpers:
             node: Server object to check
             file_path: Absolute path to file to inspect
             bytes_to_read: Number of header bytes to read
+            shell: Optional open connection to node. It is reused and
+                left open; when None one is opened and closed here.
 
         Returns:
             tuple: (header_read: bool, decoded_header: str, printable_header: str)
         """
-        shell = RemoteMachineShellConnection(node, verbose=False)
+        own_shell = shell is None
+        if own_shell:
+            shell = RemoteMachineShellConnection(node, verbose=False)
         qp = self._shell_quote(file_path)
         cmd = f"xxd -l {bytes_to_read} -p {qp} 2>/dev/null"
         output, _ = shell.execute_command(cmd)
@@ -171,14 +176,16 @@ class GSIEncryptionHelpers:
             ls_out, _ = shell.execute_command(f"ls -la {qp} 2>&1")
             xxd_err_out, _ = shell.execute_command(f"xxd -l 64 {qp} 2>&1")
             file_type_out, _ = shell.execute_command(f"file {qp} 2>&1")
-            shell.disconnect()
+            if own_shell:
+                shell.disconnect()
             ls_str = ' '.join(ls_out).strip() if ls_out else "no ls output"
             xxd_err_str = ' '.join(xxd_err_out).strip() if xxd_err_out else "(xxd also silent with stderr)"
             file_type_str = ' '.join(file_type_out).strip() if file_type_out else "unknown"
             diag = f"ls: [{ls_str}] | file: [{file_type_str}] | xxd -l 64 (with stderr): [{xxd_err_str}]"
             return False, "", f"No output from xxd. {diag}"
 
-        shell.disconnect()
+        if own_shell:
+            shell.disconnect()
         hex_str = ''.join(output).strip()
         try:
             raw_bytes = bytes.fromhex(hex_str)
@@ -217,7 +224,8 @@ class GSIEncryptionHelpers:
             return True, expected_text
         return False, printable
 
-    def verify_file_header_contains_any(self, node, file_path, expected_values, bytes_to_read=512):
+    def verify_file_header_contains_any(self, node, file_path, expected_values, bytes_to_read=512,
+                                        shell=None):
         """
         Verify that any expected value is present in the file header.
 
@@ -226,12 +234,13 @@ class GSIEncryptionHelpers:
             file_path: Absolute path to file to inspect
             expected_values: Iterable of texts expected in the file header
             bytes_to_read: Number of header bytes to inspect
+            shell: Optional open connection to node (see get_file_header_text)
 
         Returns:
             tuple: (contains_any: bool, matched_value/details: str)
         """
         header_read, actual, printable = self.get_file_header_text(
-            node, file_path, bytes_to_read=bytes_to_read
+            node, file_path, bytes_to_read=bytes_to_read, shell=shell
         )
         if not header_read:
             return False, printable
@@ -1016,7 +1025,7 @@ class GSIEncryptionHelpers:
                 filtered.append(path)
         return filtered, excluded
 
-    def verify_file_contains_key_id(self, node, file_path, key_ids):
+    def verify_file_contains_key_id(self, node, file_path, key_ids, shell=None):
         """
         Check whether any of the given key IDs appears anywhere in the file body.
 
@@ -1030,6 +1039,10 @@ class GSIEncryptionHelpers:
         bodies are full of — missing the ASCII key ID even when it is present.
         LC_ALL=C forces byte-wise matching and eliminates those false negatives.
 
+        Pass ``shell`` (an open connection to ``node``) when checking many
+        files: it is reused and left open. Opening a connection takes ~12 s
+        on the QE VMs, so one per file made validation take 25-90 minutes.
+
         Returns:
             tuple: (found: bool, matched_key_id: str|None, details: str)
         """
@@ -1037,7 +1050,9 @@ class GSIEncryptionHelpers:
         if not key_ids:
             return False, None, "no key ids supplied"
 
-        shell = RemoteMachineShellConnection(node, verbose=False)
+        own_shell = shell is None
+        if own_shell:
+            shell = RemoteMachineShellConnection(node, verbose=False)
         try:
             for key_id in key_ids:
                 cmd = f"LC_ALL=C grep -aFl -e {shlex.quote(key_id)} {shlex.quote(file_path)} 2>/dev/null"
@@ -1046,11 +1061,14 @@ class GSIEncryptionHelpers:
                     return True, key_id, f"matched {key_id}"
             return False, None, f"none of {key_ids} present in file body"
         finally:
-            shell.disconnect()
+            if own_shell:
+                shell.disconnect()
 
-    def _remote_file_size(self, node, file_path):
+    def _remote_file_size(self, node, file_path, shell=None):
         """Return the size of a remote file in bytes, or -1 if it can't be read."""
-        shell = RemoteMachineShellConnection(node, verbose=False)
+        own_shell = shell is None
+        if own_shell:
+            shell = RemoteMachineShellConnection(node, verbose=False)
         try:
             cmd = f"stat -c %s {shlex.quote(file_path)} 2>/dev/null"
             output, _ = shell.execute_command(cmd)
@@ -1060,7 +1078,8 @@ class GSIEncryptionHelpers:
                     return int(line)
             return -1
         finally:
-            shell.disconnect()
+            if own_shell:
+                shell.disconnect()
 
     def verify_gsi_data_files_key_id(self, index_nodes, expected_key_id=None,
                                      encrypted_bucket_names=None,
@@ -1182,46 +1201,50 @@ class GSIEncryptionHelpers:
             # Zero-length segment files genuinely cannot carry a key ID and are
             # tracked separately rather than counted as encryption failures.
             empty_files = []
-            for file_path in sample_files:
-                allowed_keys = self._allowed_keys_for_path(
-                    file_path, effective_bkm, fallback_keys
-                )
-                if not allowed_keys:
-                    failed_files.append(
-                        (file_path, "no key ids available for this bucket")
+            file_shell = RemoteMachineShellConnection(node, verbose=False)
+            try:
+                for file_path in sample_files:
+                    allowed_keys = self._allowed_keys_for_path(
+                        file_path, effective_bkm, fallback_keys
                     )
-                    continue
-                found, matched, details = self.verify_file_contains_key_id(
-                    node, file_path, allowed_keys
-                )
-                if found:
-                    passed_count += 1
-                    self.log.debug(
-                        f"Node {node.ip}: {file_path} contains key id {matched}"
+                    if not allowed_keys:
+                        failed_files.append(
+                            (file_path, "no key ids available for this bucket")
+                        )
+                        continue
+                    found, matched, details = self.verify_file_contains_key_id(
+                        node, file_path, allowed_keys, shell=file_shell
                     )
-                    continue
+                    if found:
+                        passed_count += 1
+                        self.log.debug(
+                            f"Node {node.ip}: {file_path} contains key id {matched}"
+                        )
+                        continue
 
-                # grep found no key ID. Distinguish a genuinely empty segment
-                # (nothing to encrypt yet) from a non-empty file that is missing
-                # its key ID (a real encryption gap). Annotate the byte size so
-                # triage can spot suspiciously small / header-only segments.
-                size = self._remote_file_size(node, file_path)
-                if size == 0:
-                    empty_files.append(
-                        (file_path, "zero-length segment (no data to encrypt)")
-                    )
-                    self.log.info(
-                        f"Node {node.ip}: {file_path} is zero-length; "
-                        "no key id expected"
-                    )
-                else:
-                    failed_files.append(
-                        (file_path, f"{details} (file_size={size} bytes)")
-                    )
-                    self.log.warning(
-                        f"Node {node.ip}: {file_path} missing key id "
-                        f"(file_size={size} bytes): {details}"
-                    )
+                    # grep found no key ID. Distinguish a genuinely empty segment
+                    # (nothing to encrypt yet) from a non-empty file that is missing
+                    # its key ID (a real encryption gap). Annotate the byte size so
+                    # triage can spot suspiciously small / header-only segments.
+                    size = self._remote_file_size(node, file_path, shell=file_shell)
+                    if size == 0:
+                        empty_files.append(
+                            (file_path, "zero-length segment (no data to encrypt)")
+                        )
+                        self.log.info(
+                            f"Node {node.ip}: {file_path} is zero-length; "
+                            "no key id expected"
+                        )
+                    else:
+                        failed_files.append(
+                            (file_path, f"{details} (file_size={size} bytes)")
+                        )
+                        self.log.warning(
+                            f"Node {node.ip}: {file_path} missing key id "
+                            f"(file_size={size} bytes): {details}"
+                        )
+            finally:
+                file_shell.disconnect()
 
             if failed_files:
                 status = "failed"
@@ -1358,46 +1381,50 @@ class GSIEncryptionHelpers:
             # Zero-length segment files genuinely cannot carry a key ID and are
             # tracked separately rather than counted as encryption failures.
             empty_files = []
-            for file_path in sample_files:
-                allowed_keys = self._allowed_keys_for_path(
-                    file_path, effective_bkm, fallback_keys
-                )
-                if not allowed_keys:
-                    failed_files.append(
-                        (file_path, "no key ids available for this bucket")
+            file_shell = RemoteMachineShellConnection(node, verbose=False)
+            try:
+                for file_path in sample_files:
+                    allowed_keys = self._allowed_keys_for_path(
+                        file_path, effective_bkm, fallback_keys
                     )
-                    continue
-                found, matched, details = self.verify_file_contains_key_id(
-                    node, file_path, allowed_keys
-                )
-                if found:
-                    passed_count += 1
-                    self.log.debug(
-                        f"Node {node.ip}: {file_path} contains key id {matched}"
+                    if not allowed_keys:
+                        failed_files.append(
+                            (file_path, "no key ids available for this bucket")
+                        )
+                        continue
+                    found, matched, details = self.verify_file_contains_key_id(
+                        node, file_path, allowed_keys, shell=file_shell
                     )
-                    continue
+                    if found:
+                        passed_count += 1
+                        self.log.debug(
+                            f"Node {node.ip}: {file_path} contains key id {matched}"
+                        )
+                        continue
 
-                # grep found no key ID. Distinguish a genuinely empty segment
-                # (nothing to encrypt yet) from a non-empty file that is missing
-                # its key ID (a real encryption gap). Annotate the byte size so
-                # triage can spot suspiciously small / header-only segments.
-                size = self._remote_file_size(node, file_path)
-                if size == 0:
-                    empty_files.append(
-                        (file_path, "zero-length segment (no data to encrypt)")
-                    )
-                    self.log.info(
-                        f"Node {node.ip}: {file_path} is zero-length; "
-                        "no key id expected"
-                    )
-                else:
-                    failed_files.append(
-                        (file_path, f"{details} (file_size={size} bytes)")
-                    )
-                    self.log.warning(
-                        f"Node {node.ip}: {file_path} missing key id "
-                        f"(file_size={size} bytes): {details}"
-                    )
+                    # grep found no key ID. Distinguish a genuinely empty segment
+                    # (nothing to encrypt yet) from a non-empty file that is missing
+                    # its key ID (a real encryption gap). Annotate the byte size so
+                    # triage can spot suspiciously small / header-only segments.
+                    size = self._remote_file_size(node, file_path, shell=file_shell)
+                    if size == 0:
+                        empty_files.append(
+                            (file_path, "zero-length segment (no data to encrypt)")
+                        )
+                        self.log.info(
+                            f"Node {node.ip}: {file_path} is zero-length; "
+                            "no key id expected"
+                        )
+                    else:
+                        failed_files.append(
+                            (file_path, f"{details} (file_size={size} bytes)")
+                        )
+                        self.log.warning(
+                            f"Node {node.ip}: {file_path} missing key id "
+                            f"(file_size={size} bytes): {details}"
+                        )
+            finally:
+                file_shell.disconnect()
 
             if failed_files:
                 status = "failed"
@@ -1527,57 +1554,61 @@ class GSIEncryptionHelpers:
             # Zero-length segment files genuinely cannot carry a key ID and are
             # tracked separately rather than counted as encryption failures.
             empty_files = []
-            for file_path in sample_files:
-                allowed_keys = self._allowed_keys_for_path(
-                    file_path, effective_bkm, fallback_keys
-                )
-                if not allowed_keys:
-                    failed_files.append(
-                        (file_path, "no key ids available for this bucket")
+            file_shell = RemoteMachineShellConnection(node, verbose=False)
+            try:
+                for file_path in sample_files:
+                    allowed_keys = self._allowed_keys_for_path(
+                        file_path, effective_bkm, fallback_keys
                     )
-                    continue
-                found, matched, details = self.verify_file_contains_key_id(
-                    node, file_path, allowed_keys
-                )
-                if found:
-                    passed_count += 1
-                    self.log.debug(
-                        f"Node {node.ip}: {file_path} contains key id {matched}"
+                    if not allowed_keys:
+                        failed_files.append(
+                            (file_path, "no key ids available for this bucket")
+                        )
+                        continue
+                    found, matched, details = self.verify_file_contains_key_id(
+                        node, file_path, allowed_keys, shell=file_shell
                     )
-                    continue
+                    if found:
+                        passed_count += 1
+                        self.log.debug(
+                            f"Node {node.ip}: {file_path} contains key id {matched}"
+                        )
+                        continue
 
-                # grep found no key ID. Distinguish a genuinely empty/not-yet-
-                # written segment (nothing to encrypt yet) from a non-empty
-                # file that is missing its key ID (a real encryption gap).
-                # Annotate the byte size so triage can spot suspiciously
-                # small / header-only segments.
-                size = self._remote_file_size(node, file_path)
-                if size == 0:
-                    empty_files.append(
-                        (file_path, "zero-length segment (no data to encrypt)")
-                    )
-                    self.log.info(
-                        f"Node {node.ip}: {file_path} is zero-length; "
-                        "no key id expected"
-                    )
-                elif size == self._BHIVE_LSS_PLACEHOLDER_PAGE_SIZE_BYTES:
-                    empty_files.append(
-                        (file_path,
-                         f"preallocated placeholder page "
-                         f"({size} bytes, no payload written yet)")
-                    )
-                    self.log.info(
-                        f"Node {node.ip}: {file_path} is a single preallocated "
-                        f"page ({size} bytes) with no payload yet; no key id expected"
-                    )
-                else:
-                    failed_files.append(
-                        (file_path, f"{details} (file_size={size} bytes)")
-                    )
-                    self.log.warning(
-                        f"Node {node.ip}: {file_path} missing key id "
-                        f"(file_size={size} bytes): {details}"
-                    )
+                    # grep found no key ID. Distinguish a genuinely empty/not-yet-
+                    # written segment (nothing to encrypt yet) from a non-empty
+                    # file that is missing its key ID (a real encryption gap).
+                    # Annotate the byte size so triage can spot suspiciously
+                    # small / header-only segments.
+                    size = self._remote_file_size(node, file_path, shell=file_shell)
+                    if size == 0:
+                        empty_files.append(
+                            (file_path, "zero-length segment (no data to encrypt)")
+                        )
+                        self.log.info(
+                            f"Node {node.ip}: {file_path} is zero-length; "
+                            "no key id expected"
+                        )
+                    elif size == self._BHIVE_LSS_PLACEHOLDER_PAGE_SIZE_BYTES:
+                        empty_files.append(
+                            (file_path,
+                             f"preallocated placeholder page "
+                             f"({size} bytes, no payload written yet)")
+                        )
+                        self.log.info(
+                            f"Node {node.ip}: {file_path} is a single preallocated "
+                            f"page ({size} bytes) with no payload yet; no key id expected"
+                        )
+                    else:
+                        failed_files.append(
+                            (file_path, f"{details} (file_size={size} bytes)")
+                        )
+                        self.log.warning(
+                            f"Node {node.ip}: {file_path} missing key id "
+                            f"(file_size={size} bytes): {details}"
+                        )
+            finally:
+                file_shell.disconnect()
 
             if failed_files:
                 status = "failed"
@@ -1683,46 +1714,50 @@ class GSIEncryptionHelpers:
             # Zero-length segment files genuinely cannot carry a key ID and are
             # tracked separately rather than counted as encryption failures.
             empty_files = []
-            for file_path in sample_files:
-                allowed_keys = self._allowed_keys_for_path(
-                    file_path, effective_bkm, fallback_keys
-                )
-                if not allowed_keys:
-                    failed_files.append(
-                        (file_path, "no key ids available for this bucket")
+            file_shell = RemoteMachineShellConnection(node, verbose=False)
+            try:
+                for file_path in sample_files:
+                    allowed_keys = self._allowed_keys_for_path(
+                        file_path, effective_bkm, fallback_keys
                     )
-                    continue
-                found, matched, details = self.verify_file_contains_key_id(
-                    node, file_path, allowed_keys
-                )
-                if found:
-                    passed_count += 1
-                    self.log.debug(
-                        f"Node {node.ip}: {file_path} contains key id {matched}"
+                    if not allowed_keys:
+                        failed_files.append(
+                            (file_path, "no key ids available for this bucket")
+                        )
+                        continue
+                    found, matched, details = self.verify_file_contains_key_id(
+                        node, file_path, allowed_keys, shell=file_shell
                     )
-                    continue
+                    if found:
+                        passed_count += 1
+                        self.log.debug(
+                            f"Node {node.ip}: {file_path} contains key id {matched}"
+                        )
+                        continue
 
-                # grep found no key ID. Distinguish a genuinely empty segment
-                # (nothing to encrypt yet) from a non-empty file that is missing
-                # its key ID (a real encryption gap). Annotate the byte size so
-                # triage can spot suspiciously small / header-only segments.
-                size = self._remote_file_size(node, file_path)
-                if size <= 0:  # 0 = empty segment, -1 = compacted away after find
-                    empty_files.append(
-                        (file_path, "zero-length segment (no data to encrypt)")
-                    )
-                    self.log.info(
-                        f"Node {node.ip}: {file_path} is zero-length; "
-                        "no key id expected"
-                    )
-                else:
-                    failed_files.append(
-                        (file_path, f"{details} (file_size={size} bytes)")
-                    )
-                    self.log.warning(
-                        f"Node {node.ip}: {file_path} missing key id "
-                        f"(file_size={size} bytes): {details}"
-                    )
+                    # grep found no key ID. Distinguish a genuinely empty segment
+                    # (nothing to encrypt yet) from a non-empty file that is missing
+                    # its key ID (a real encryption gap). Annotate the byte size so
+                    # triage can spot suspiciously small / header-only segments.
+                    size = self._remote_file_size(node, file_path, shell=file_shell)
+                    if size <= 0:  # 0 = empty segment, -1 = compacted away after find
+                        empty_files.append(
+                            (file_path, "zero-length segment (no data to encrypt)")
+                        )
+                        self.log.info(
+                            f"Node {node.ip}: {file_path} is zero-length; "
+                            "no key id expected"
+                        )
+                    else:
+                        failed_files.append(
+                            (file_path, f"{details} (file_size={size} bytes)")
+                        )
+                        self.log.warning(
+                            f"Node {node.ip}: {file_path} missing key id "
+                            f"(file_size={size} bytes): {details}"
+                        )
+            finally:
+                file_shell.disconnect()
 
             if failed_files:
                 status = "failed"
@@ -1798,26 +1833,30 @@ class GSIEncryptionHelpers:
 
             passed_count = 0
             failed_files = []
-            for file_path in error_files[:20]:
-                allowed_keys = self._allowed_keys_for_path(
-                    file_path, effective_bkm, fallback_keys
-                )
-                is_encrypted, details = self.verify_file_encryption_magic_bytes(
-                    node, file_path
-                )
-                if not is_encrypted:
-                    failed_files.append((file_path, details))
-                    continue
-                if allowed_keys:
-                    found, matched = self.verify_file_header_contains_any(
-                        node, file_path, allowed_keys
+            file_shell = RemoteMachineShellConnection(node, verbose=False)
+            try:
+                for file_path in error_files[:20]:
+                    allowed_keys = self._allowed_keys_for_path(
+                        file_path, effective_bkm, fallback_keys
                     )
-                    if not found:
-                        failed_files.append(
-                            (file_path, f"key id {allowed_keys} not in header")
-                        )
+                    is_encrypted, details = self.verify_file_encryption_magic_bytes(
+                        node, file_path, shell=file_shell
+                    )
+                    if not is_encrypted:
+                        failed_files.append((file_path, details))
                         continue
-                passed_count += 1
+                    if allowed_keys:
+                        found, matched = self.verify_file_header_contains_any(
+                            node, file_path, allowed_keys, shell=file_shell
+                        )
+                        if not found:
+                            failed_files.append(
+                                (file_path, f"key id {allowed_keys} not in header")
+                            )
+                            continue
+                    passed_count += 1
+            finally:
+                file_shell.disconnect()
 
             status = "passed" if passed_count and not failed_files else "failed"
             results[node.ip] = {
@@ -2590,27 +2629,31 @@ class GSIEncryptionHelpers:
 
             passed_count = 0
             failed_files = []
-            for file_path in codebook_files[:30]:
-                allowed_keys = self._allowed_keys_for_path(
-                    file_path, effective_bkm, fallback_keys
-                )
-                is_encrypted, details = self.verify_file_encryption_magic_bytes(
-                    node, file_path
-                )
-                if not is_encrypted:
-                    failed_files.append((file_path, details))
-                    continue
-                if allowed_keys:
-                    found, matched = self.verify_file_header_contains_any(
-                        node, file_path, allowed_keys
+            file_shell = RemoteMachineShellConnection(node, verbose=False)
+            try:
+                for file_path in codebook_files[:30]:
+                    allowed_keys = self._allowed_keys_for_path(
+                        file_path, effective_bkm, fallback_keys
                     )
-                    if not found:
-                        failed_files.append(
-                            (file_path,
-                             f"header missing any of allowed key ids {allowed_keys}")
-                        )
+                    is_encrypted, details = self.verify_file_encryption_magic_bytes(
+                        node, file_path, shell=file_shell
+                    )
+                    if not is_encrypted:
+                        failed_files.append((file_path, details))
                         continue
-                passed_count += 1
+                    if allowed_keys:
+                        found, matched = self.verify_file_header_contains_any(
+                            node, file_path, allowed_keys, shell=file_shell
+                        )
+                        if not found:
+                            failed_files.append(
+                                (file_path,
+                                 f"header missing any of allowed key ids {allowed_keys}")
+                            )
+                            continue
+                    passed_count += 1
+            finally:
+                file_shell.disconnect()
 
             status = "passed" if passed_count and not failed_files else "failed"
             results[node.ip] = {
@@ -2738,7 +2781,7 @@ class GSIEncryptionHelpers:
                     # Check every candidate key id (not just a single stringified
                     # value) — same pattern as verify_gsi_data_files_key_id.
                     found, matched_key, _details = self.verify_file_contains_key_id(
-                        node, fpath, key_ids
+                        node, fpath, key_ids, shell=shell
                     )
                     if not found:
                         # metadata_repo wal/sstable files do NOT carry the

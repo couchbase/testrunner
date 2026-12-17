@@ -801,6 +801,7 @@ class BaseSecondaryIndexingTests(QueryTests):
         metadata_inst_ids = self._build_metadata_inst_id_set_safe(index_nodes)
 
         def _safe_run(category, fn, *args, **kwargs):
+            start = time.time()
             try:
                 results[category] = fn(*args, **kwargs)
             except Exception as exc:
@@ -813,6 +814,7 @@ class BaseSecondaryIndexingTests(QueryTests):
                         "reason": f"verifier raised: {exc!r}",
                     }
                 }
+            self.log.info(f"[{category}] verifier took {time.time() - start:.1f}s")
 
         # MOI-specific verifiers
         _safe_run("snapshots",
@@ -901,6 +903,7 @@ class BaseSecondaryIndexingTests(QueryTests):
         metadata_inst_ids = self._build_metadata_inst_id_set_safe(index_nodes)
 
         def _safe_run(category, fn, *args, **kwargs):
+            start = time.time()
             try:
                 results[category] = fn(*args, **kwargs)
             except Exception as exc:
@@ -913,6 +916,7 @@ class BaseSecondaryIndexingTests(QueryTests):
                         "reason": f"verifier raised: {exc!r}",
                     }
                 }
+            self.log.info(f"[{category}] verifier took {time.time() - start:.1f}s")
 
         # Plasma-specific (each skips gracefully if no Plasma files found)
         _safe_run("data_files_key_id",
@@ -1017,6 +1021,7 @@ class BaseSecondaryIndexingTests(QueryTests):
                     "— projector_stats_log check recorded as failed")
 
         def _safe_run(category, fn, *args, **kwargs):
+            start = time.time()
             try:
                 results[category] = fn(*args, **kwargs)
             except Exception as exc:
@@ -1029,6 +1034,7 @@ class BaseSecondaryIndexingTests(QueryTests):
                         "reason": f"verifier raised: {exc!r}",
                     }
                 }
+            self.log.info(f"[{category}] verifier took {time.time() - start:.1f}s")
 
         _safe_run("indexer_stats_log",
                   helper.verify_gsi_indexer_stats_log_encrypted,
