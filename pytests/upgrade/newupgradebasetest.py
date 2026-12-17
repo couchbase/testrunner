@@ -479,12 +479,41 @@ class NewUpgradeBaseTest(BaseTestCase):
                                      drain_rate, self.num_items * (self.num_replicas + 1)))
         self.change_settings()
 
+    @staticmethod
+    def _get_toybuild_repo(toybuild_upgrade_url, version):
+        """Return the toybuilds base URL (trailing slash, no build number).
+
+        - Accepts ".../toybuilds/" or ".../toybuilds/<build_number>/".
+        - Not imported from scripts.install_utils: it puts scripts/ on sys.path,
+          and scripts/rebalance.py then shadows the pytests/rebalance package.
+        """
+        repo = toybuild_upgrade_url.strip().rstrip('/')
+        try:
+            build_number = version.split('-')[1]
+        except IndexError:
+            build_number = None
+        if build_number and repo.endswith('/' + build_number):
+            repo = repo[:-len(build_number)]
+        else:
+            repo = repo + '/'
+        return repo
+
     def _get_build(self, server, version, remote, is_amazon=False, info=None):
         if info is None:
             info = remote.extract_remote_info()
         build_repo = CB_REPO
-        if version[:5] in CB_RELEASE_BUILDS.keys():
-            build_repo = CB_REPO + CB_VERSION_NAME[version[:3]] + "/"
+        # Toy builds are published under a "toybuilds/<build_number>/" directory
+        # instead of the release codename directory. When a toybuild URL is
+        # supplied, point the repo at that directory so the build name is
+        # constructed exactly as usual but downloaded from the toybuild path.
+        toybuild_upgrade_url = self.input.param('toybuild_upgrade_url', None)
+        if toybuild_upgrade_url:
+            build_repo = self._get_toybuild_repo(toybuild_upgrade_url, version)
+            self.log.info("Using toybuild repo %s for upgrade version %s"
+                          % (build_repo, version))
+        elif version[:5] in CB_RELEASE_BUILDS.keys():
+            if version[:3] in CB_VERSION_NAME:
+                build_repo = CB_REPO + CB_VERSION_NAME[version[:3]] + "/"
         builds, changes = BuildQuery().get_all_builds(version=version, timeout=self.wait_timeout * 5, \
                                                       deliverable_type=info.deliverable_type,
                                                       architecture_type=info.architecture_type, \
