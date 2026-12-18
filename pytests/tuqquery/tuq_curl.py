@@ -32,6 +32,15 @@ INDEX_DEFINITION = {
 }
 
 
+# Error for a user without query_external_access. 8.5 generalised the wording from "using the CURL()
+# function" to "that send requests to external services"; the code (13014) and role are unchanged.
+EXTERNAL_ACCESS_ERRORS = (
+    "UserdoesnothavecredentialstorunqueriesusingtheCURL()function."
+    "Addrolequery_external_accesstoallowthestatementtorun.",
+    "Userdoesnothavecredentialstorunqueriesthatsendrequeststoexternalservices."
+    "Addrolequery_external_accesstoallowthestatementtorun.",
+)
+
 class QueryCurlTests(QueryTests):
     def setUp(self):
         super(QueryCurlTests, self).setUp()
@@ -522,21 +531,27 @@ class QueryCurlTests(QueryTests):
     '''Test that redirect links are not followed, queries to links that contain redirects should
        return null'''
     def test_redirect(self):
-        url = "'https://httpbin.org/redirect-to?url=" \
-              "https://jira.atlassian.com/rest/api/latest/issue/JRA-9'"
+        # httpbin.org only redirects to its allow list (example.com/.net/.org, httpbin.org), and
+        # answers anything else with 403 "Forbidden redirect URL", so redirect to example.com.
+        url = "'https://httpbin.org/redirect-to?url=https://example.com/'"
         query = "select curl(" + url + ")"
         self.log.info(f"query: {query}")
         curl = self.shell.execute_commands_inside(self.cbqpath, query, '', '', '', '', '')
         actual_curl = self.convert_to_json(curl)
         self.assertTrue("HTTP302from" in actual_curl['errors'][0]['reason']['cause']['error'], actual_curl)
 
+        # httpbin.org no longer issues redirects to file:// URLs (403 "Forbidden redirect URL"),
+        # so this case can only check that the redirect is not followed: either the 302 comes
+        # back, or httpbin refuses it. In both cases the file must not be read.
         url = "'https://httpbin.org/redirect-to?url=" \
               "file:///opt/couchbase/var/lib/couchbase/config/ssl-cert-key.pem'"
         query = "select curl(" + url + ")"
         self.log.info(f"query: {query}")
         curl = self.shell.execute_commands_inside(self.cbqpath, query, '', '', '', '', '')
         actual_curl = self.convert_to_json(curl)
-        self.assertTrue("HTTP302from" in actual_curl['errors'][0]['reason']['cause']['error'], actual_curl)
+        cause = actual_curl['errors'][0]['reason']['cause']['error']
+        self.assertTrue("HTTP302from" in cause or "Forbiddenredirect" in cause, actual_curl)
+        self.assertNotIn("PRIVATEKEY", str(actual_curl))
 
         # Regular curl only follows redirect if the location option is used, make sure location
         # option cannot be used by n1ql curl
@@ -580,7 +595,8 @@ class QueryCurlTests(QueryTests):
             n1ql_query, self.username, self.password)
         curl = self.shell.execute_commands_inside(self.cbqpath, query, '', '', '', '', '')
         json_curl = self.convert_to_json(curl)
-        result = self.run_cbq_query('select * from system:prepareds')
+        # system:prepareds may also hold entries made by other statements; check only this one
+        result = self.run_cbq_query("select * from system:prepareds where name = 'prepared_with_curl'")
         self.assertEqual(result['results'][0]['prepareds']['name'], 'prepared_with_curl')
         self.assertEqual(result['metrics']['resultCount'], len(self.servers))
         self.assertEqual(result['results'][0]['prepareds']['statement'], n1ql_query)
@@ -983,6 +999,18 @@ class QueryCurlTests(QueryTests):
         actual_curl = self.convert_to_json(curl)
         self.assertEqual(actual_curl['results'][0]['$1']['error_message'], "TheprovidedAPIkeyisinvalid.")
 
+    def _curl_retry_on_reset(self, query, attempts=3):
+        """badssl.com sometimes resets the connection from the lab network; retry those."""
+        actual_curl = None
+        for i in range(attempts):
+            curl = self.shell.execute_commands_inside(self.cbqpath, query, '', '', '', '', '')
+            actual_curl = self.convert_to_json(curl)
+            if "connectionresetbypeer" not in str(actual_curl):
+                break
+            self.log.info(f"connection reset by peer, retry {i + 1} of {attempts}")
+            self.sleep(5)
+        return actual_curl
+
     '''Tests what happens when you try to access a site with different types of invalid certs'''
     def test_invalid_certs(self):
         top_error = "Errorevaluatingprojection"
@@ -997,32 +1025,28 @@ class QueryCurlTests(QueryTests):
         url = "'https://expired.badssl.com/'"
         query = "select curl(" + url + ")"
         self.log.info(f"query: {query}")
-        curl = self.shell.execute_commands_inside(self.cbqpath, query, '', '', '', '', '')
-        actual_curl = self.convert_to_json(curl)
+        actual_curl = self._curl_retry_on_reset(query)
         self.assertEqual(actual_curl['errors'][0]['msg'], top_error)
         self.assertTrue("certificatehasexpiredorisnotyetvalid" in actual_curl['errors'][0]['reason']['cause']['error'], actual_curl)
 
         url = "'https://self-signed.badssl.com/'"
         query = "select curl(" + url + ")"
         self.log.info(f"query: {query}")
-        curl = self.shell.execute_commands_inside(self.cbqpath, query, '', '', '', '', '')
-        actual_curl = self.convert_to_json(curl)
+        actual_curl = self._curl_retry_on_reset(query)
         self.assertEqual(actual_curl['errors'][0]['msg'], top_error)
         self.assertTrue("certificatesignedbyunknownauthority" in actual_curl['errors'][0]['reason']['cause']['error'], actual_curl)
 
         url = "'https://wrong.host.badssl.com/'"
         query = "select curl(" + url + ")"
         self.log.info(f"query: {query}")
-        curl = self.shell.execute_commands_inside(self.cbqpath, query, '', '', '', '', '')
-        actual_curl = self.convert_to_json(curl)
+        actual_curl = self._curl_retry_on_reset(query)
         self.assertEqual(actual_curl['errors'][0]['msg'], top_error)
         self.assertTrue("certificateisvalidfor*.badssl.com,badssl.com,notwrong.host.badssl.com" in actual_curl['errors'][0]['reason']['cause']['error'], actual_curl)
 
         url = "'https://superfish.badssl.com/'"
         query = "select curl(" + url + ")"
         self.log.info(f"query: {query}")
-        curl = self.shell.execute_commands_inside(self.cbqpath, query, '', '', '', '', '')
-        actual_curl = self.convert_to_json(curl)
+        actual_curl = self._curl_retry_on_reset(query)
         self.assertEqual(actual_curl['errors'][0]['msg'], top_error)
         self.assertTrue("certificatehasexpiredorisnotyetvalid" in actual_curl['errors'][0]['reason']['cause']['error'], actual_curl)
 
@@ -1064,8 +1088,6 @@ class QueryCurlTests(QueryTests):
        can use curl'''
 
     def test_curl_access(self):
-        error_msg = "UserdoesnothavecredentialstorunqueriesusingtheCURL()function." \
-                    "Addrolequery_external_accesstoallowthestatementtorun."
         cbqpath = '%scbq' % self.path + " -e %s:%s -u 'no_curl' -p 'password' -q " % (self.master.ip,
                                                                                       self.n1ql_port)
         # The query that curl will send to couchbase
@@ -1076,7 +1098,7 @@ class QueryCurlTests(QueryTests):
         curl = self.shell.execute_commands_inside(cbqpath, query, '', '', '', '', '')
         # http error 401 is also returned so let's split the result without it
         json_curl = self.convert_to_json(curl.split("\x1b")[0])
-        self.assertEqual(json_curl['errors'][0]['msg'], error_msg)
+        self.assertIn(json_curl['errors'][0]['msg'], EXTERNAL_ACCESS_ERRORS, json_curl)
 
         cbqpath = '%scbq' % self.path + " -e %s:%s -u 'curl' -p 'password' -q " % (self.master.ip,
                                                                                    self.n1ql_port)
@@ -1124,9 +1146,6 @@ class QueryCurlTests(QueryTests):
         error_msg = "UserdoesnothavecredentialstorunINSERTqueriesondefault:default.Addrolequery_" \
                     "insertondefault:defaulttoallowthestatementtorun."
 
-        error_msg2 = "UserdoesnothavecredentialstorunqueriesusingtheCURL()function.Addrole" \
-                     "query_external_accesstoallowthestatementtorun."
-
         cbqpath = '%scbq' % self.path + " -e %s:%s -u 'no_curl' -p 'password' -q " % (self.master.ip,
                                                                                       self.n1ql_port)
         n1ql_query = 'select * from ' + self.sample_bucket + ' limit 1'
@@ -1140,7 +1159,7 @@ class QueryCurlTests(QueryTests):
             curl = curl.split("\x1b[")[0]
         json_curl = self.convert_to_json(curl)
         self.assertTrue(json_curl['errors'][0]['msg'] == error_msg
-                        or json_curl['errors'][0]['msg'] == error_msg2, json_curl)
+                        or json_curl['errors'][0]['msg'] in EXTERNAL_ACCESS_ERRORS, json_curl)
 
         cbqpath = '%scbq' % self.path + " -e %s:%s -u 'curl_no_insert' -p 'password' -q " % \
                   (self.master.ip, self.n1ql_port)
@@ -1168,7 +1187,7 @@ class QueryCurlTests(QueryTests):
             curl = curl.split("\x1b[")[0]
         json_curl = self.convert_to_json(curl)
         self.assertTrue(json_curl['errors'][0]['msg'] == error_msg
-                        or json_curl['errors'][0]['msg'] == error_msg2, json_curl)
+                        or json_curl['errors'][0]['msg'] in EXTERNAL_ACCESS_ERRORS, json_curl)
 
     '''Test if curl privileges can be used to circumvent other privileges, (insert,update,delete)'''
 

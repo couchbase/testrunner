@@ -2274,7 +2274,10 @@ class QueryUDFTests(QueryTests):
             the_exception = cm.exception
             # Check that the error code and message are as expected
             self.assertIn("13014", str(the_exception))
-            self.assertIn("User does not have credentials to run queries using the CURL() function", str(the_exception))
+            # 8.5 reworded this ("that send requests to external services"); code and role are unchanged
+            self.assertTrue("User does not have credentials to run queries using the CURL() function" in str(the_exception)
+                            or "User does not have credentials to run queries that send requests to external services"
+                            in str(the_exception), str(the_exception))
             self.assertIn("missing_role", str(the_exception))
             self.assertIn("query_external_access", str(the_exception))
         finally:
