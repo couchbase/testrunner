@@ -7,8 +7,12 @@ from deepdiff import DeepDiff
 import re
 class QueryAiQGTests(QueryTests):
 
+    # Floats are rounded to this many decimals before comparing (see _round_floats), and values
+    # that still differ by at most one rounding step are treated as equal (see _diff_results).
+    FLOAT_DECIMALS = 6
+
     @staticmethod
-    def _round_floats(obj, ndigits=2):
+    def _round_floats(obj, ndigits=FLOAT_DECIMALS):
         """Recursively round floats before handing results to DeepDiff(ignore_order=True).
         That pairing step runs before significant_digits rounding, so a float-only difference
         from non-associative SUM() aggregation (a different partial-sum merge order between
@@ -24,6 +28,35 @@ class QueryAiQGTests(QueryTests):
         if isinstance(obj, list):
             return [QueryAiQGTests._round_floats(v, ndigits) for v in obj]
         return obj
+
+    @staticmethod
+    def _diff_results(actual, expected, ndigits=FLOAT_DECIMALS):
+        """DeepDiff of two query results that tolerates float noise from a different aggregation
+        order between plans. Rounding alone fails when a value sits on a rounding boundary
+        (an AVG of cent prices such as 421.175 rounds to .17 on one plan and .18 on the other),
+        so numeric changes of at most one rounding step, or a tiny relative amount for large
+        values, are dropped. Any other difference (missing or extra rows, NULL vs number,
+        a larger numeric change) is returned as before."""
+        diff = DeepDiff(QueryAiQGTests._round_floats(actual, ndigits),
+                        QueryAiQGTests._round_floats(expected, ndigits),
+                        ignore_order=True, significant_digits=5)
+        if not diff or not set(diff.keys()) <= {'values_changed', 'type_changes'}:
+            return diff
+        step = 1.5 * 10 ** -ndigits
+
+        def is_number(v):
+            return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+        def within_noise(change):
+            old, new = change.get('old_value'), change.get('new_value')
+            if not (is_number(old) and is_number(new)):
+                return False
+            return abs(old - new) <= max(step, 1e-9 * max(abs(old), abs(new)))
+
+        for kind in ('values_changed', 'type_changes'):
+            if kind in diff and all(within_noise(c) for c in diff[kind].values()):
+                del diff[kind]
+        return diff
 
     def setUp(self):
         super(QueryAiQGTests, self).setUp()
@@ -281,9 +314,7 @@ class QueryAiQGTests(QueryTests):
 
                     # Compare results
                     self.log.info("Comparing results between CBO and non-CBO runs...")
-                    diff = DeepDiff(self._round_floats(result_cbo['results']),
-                                  self._round_floats(result_no_cbo['results']),
-                                  ignore_order=True, significant_digits=5)
+                    diff = self._diff_results(result_cbo['results'], result_no_cbo['results'])
                     if diff:
                         if len(str(diff)) < 5000:
                             self.log.error(f"Results do not match between CBO and non-CBO runs for query {self.query_number}. Differences: {diff}")
@@ -311,13 +342,9 @@ class QueryAiQGTests(QueryTests):
                 # Validate actual result matches expected result
                 if expected_result is not None:
                     if compare_udf:
-                        diff = DeepDiff(self._round_floats(actual_result['results'][0]['$1']),
-                                        self._round_floats(expected_result['results']),
-                                        ignore_order=True, significant_digits=5)
+                        diff = self._diff_results(actual_result['results'][0]['$1'], expected_result['results'])
                     else:
-                        diff = DeepDiff(self._round_floats(actual_result['results']),
-                                        self._round_floats(expected_result['results']),
-                                        ignore_order=True, significant_digits=5)
+                        diff = self._diff_results(actual_result['results'], expected_result['results'])
                     if diff:
                         # Only log diff if it's not too large
                         if len(str(diff)) < 5000:
