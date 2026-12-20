@@ -314,6 +314,101 @@ class EventingUpgrade(NewUpgradeBaseTest, EventingBaseTest):
         self.skip_metabucket_check = True
 
 
+    def test_online_upgrade_7_node_kv_eventing_graceful_delta(self):
+        """
+        Rolling in-place upgrade of a 7-node cluster with kv,eventing on every node.
+        Each node (master last): graceful failover -> upgrade -> delta recovery -> rebalance.
+          - Functions deployed before the upgrade must still be deployed after it.
+          - Mutations loaded while the upgrade is in progress must all be processed.
+          - New collection-scoped functions are deployed and verified after the upgrade.
+        No n1ql/fts/analytics handlers: the cluster has no query, index, fts or cbas service.
+        """
+        self.assertEqual(self.nodes_init, 7, "Test requires nodes_init=7, got {0}".format(self.nodes_init))
+        self.assertGreaterEqual(self.num_replicas, 1, "Graceful failover needs at least 1 replica")
+        self.failover_type = "graceful"
+        self.in_place_upgrade = True
+        # Pre-upgrade: install old version, form the cluster, deploy handlers
+        self._install_and_setup_online_cluster(
+            install_spares=False, services="-".join(["kv,eventing"] * self.nodes_init))
+        self._capture_pre_upgrade_node_services()
+        self._create_upgrade_buckets()
+        self._load_pre_upgrade_data()
+        self._deploy_pre_upgrade_handlers()
+        self.deploy_handler_by_name("bucket_op")
+        self._verify_doc_count("{0}._default._default".format(self.dst_bucket_name), self.docs_per_day * 2016)
+        self.print_eventing_stats_from_all_eventing_nodes()
+        # Online upgrade: graceful failover + delta recovery of each node, master last
+        load_thread = self._start_eventing_background_load()
+        self.online_upgrade_failover_in_place(recovery_type="delta", graceful=True)
+        self._finish_eventing_background_load(load_thread)
+        self._refresh_after_online_upgrade()
+        self._verify_cluster_services_after_upgrade()
+        # Post-upgrade infra
+        self._enable_tls_if_configured()
+        # Pre-upgrade handlers: still deployed and nothing lost
+        total_docs = self.docs_per_day * 2016
+        for name in ("bucket_op", "timers", "during_upgrade_handler"):
+            self.wait_for_handler_state(name, "deployed")
+        self._verify_doc_count("{0}._default._default".format(self.dst_bucket_name), total_docs)
+        self._verify_doc_count("{0}._default._default".format(self.dst_bucket_name1), total_docs)
+        # Post-upgrade handlers and validation cycles
+        self._deploy_post_upgrade_handlers(include_fts_analytics=False, include_n1ql=False)
+        self._run_full_mutation_cycle(include_fts_analytics=False, include_n1ql=False)
+        self._run_pause_resume_cycle(include_fts_analytics=False, include_n1ql=False)
+        self.print_eventing_stats_from_all_eventing_nodes()
+        self.skip_metabucket_check = True
+
+    def test_online_upgrade_two_hop_timer_graceful_failover(self):
+        """
+        MB-75251: timer function deployed on 7.6.x hangs graceful failover on the second upgrade.
+        Two in-place upgrades (graceful failover -> upgrade -> delta recovery -> rebalance per node):
+          - initial_version: deploy a scoped timer function.
+          - Hop 1 to intermediate_version (8.0.0): deploy two scoped bucket-op functions.
+          - Hop 2 to upgrade_version: the failover hang shows up here.
+        """
+        target_version = self.upgrade_version
+        intermediate_version = self.input.param("intermediate_version", "8.0.0-3777")
+        doc_count = self.docs_per_day * 2016
+        timer_handler = "handler_code/bucket_op_with_timers.js"
+        bucket_op_handler = "handler_code/delete_doc_bucket_op.js"
+        collections = ["timers", "bucket-op1", "bucket-op2"]
+        self.failover_type = "graceful"
+        self.in_place_upgrade = True
+        # Initial version: form the cluster, create buckets and collections
+        self._install_and_setup_online_cluster(
+            install_spares=False, services="-".join(["kv,eventing"] * self.nodes_init))
+        self._create_minimal_upgrade_buckets()
+        collections_rest = CollectionsRest(self.master)
+        for bucket in (self.src_bucket_name, self.dst_bucket_name, self.metadata_bucket_name):
+            collections_rest.create_scope(bucket, self.event_scope_name)
+            for collection in collections:
+                collections_rest.create_collection(bucket, self.event_scope_name, collection)
+        self.function_scope = {"bucket": self.src_bucket_name, "scope": self.event_scope_name}
+        self._refresh_after_online_upgrade()
+        self._load_and_deploy_scoped_handler("timers", timer_handler, doc_count)
+        # Hop 1: initial -> intermediate version
+        self.upgrade_version = intermediate_version
+        self.online_upgrade_failover_in_place(recovery_type="delta", graceful=True)
+        self._refresh_after_online_upgrade()
+        self.wait_for_handler_state("timers", "deployed")
+        for name in ("bucket-op1", "bucket-op2"):
+            self._load_and_deploy_scoped_handler(name, bucket_op_handler, doc_count)
+        # Hop 2: intermediate -> target version
+        self.upgrade_version = target_version
+        self.online_upgrade_failover_in_place(recovery_type="delta", graceful=True)
+        self._refresh_after_online_upgrade()
+        # All functions still deployed and processing: delete everything, then load again
+        for name in collections:
+            self.wait_for_handler_state(name, "deployed")
+            self._verify_doc_count(self._ns(self.dst_bucket_name, name), doc_count)
+        for is_delete, expected_count in ((True, 0), (False, doc_count)):
+            for name in collections:
+                self.load_data_to_collection(doc_count, self._ns(self.src_bucket_name, name), is_delete=is_delete)
+            for name in collections:
+                self._verify_doc_count(self._ns(self.dst_bucket_name, name), expected_count)
+        self.print_eventing_stats_from_all_eventing_nodes()
+        self.skip_metabucket_check = True
+
     def test_killing_eventing_producer_and_rebalance_in_after_upgrade(self):
         """
         MB-71327, CBSE-22907 -  Scenario 1
@@ -755,6 +850,18 @@ class EventingUpgrade(NewUpgradeBaseTest, EventingBaseTest):
             self.pause_handler_by_name("timers")
             self.resume_handler_by_name("timers")
 
+    def _load_and_deploy_scoped_handler(self, name, appcode, doc_count):
+        """Load <src>.<scope>.<name>, deploy function <name> on it, verify <dst>.<scope>.<name>."""
+        src_ns = self._ns(self.src_bucket_name, name)
+        dst_ns = self._ns(self.dst_bucket_name, name)
+        self.load_data_to_collection(doc_count, src_ns)
+        self.create_function_with_collection(
+            name, appcode, src_namespace=src_ns,
+            meta_namespace=self._ns(self.metadata_bucket_name, name),
+            collection_bindings=["dst_bucket.{0}.rw".format(dst_ns)])
+        self.deploy_handler_by_name(name)
+        self._verify_doc_count(dst_ns, doc_count)
+
     def _verify_pre_upgrade_handlers_survived(self):
         """Verify pre-upgrade handlers survived the upgrade and data is intact."""
         self.wait_for_handler_state("bucket_op", "undeployed")
@@ -831,9 +938,10 @@ class EventingUpgrade(NewUpgradeBaseTest, EventingBaseTest):
         if count == 0:
             self.fail("Analytics airline collection has 0 docs — ingestion failed")
 
-    def _deploy_post_upgrade_handlers(self, include_fts_analytics=True):
+    def _deploy_post_upgrade_handlers(self, include_fts_analytics=True, include_n1ql=True):
         """Deploy post-upgrade (collection-scoped) handlers; pass
-        include_fts_analytics=False to skip the travel-sample-dependent ones."""
+        include_fts_analytics=False to skip the travel-sample-dependent ones and
+        include_n1ql=False on clusters without a query service."""
         self.add_built_in_server_user()
         self.restServer = self.get_nodes_from_services_map(service_type="eventing")
         self.rest = RestConnection(self.restServer)
@@ -851,15 +959,16 @@ class EventingUpgrade(NewUpgradeBaseTest, EventingBaseTest):
             collection_bindings=["dst_bucket.{0}.rw".format(
                 self._ns(self.dst_bucket_name, self.curl_collection_name))],
             is_curl=True)
-        self.create_function_with_collection(
-            "n1ql", "handler_code/collections/n1ql_insert_update.js",
-            src_namespace=src_ns, meta_namespace=meta_ns)
+        if include_n1ql:
+            self.create_function_with_collection(
+                "n1ql", "handler_code/collections/n1ql_insert_update.js",
+                src_namespace=src_ns, meta_namespace=meta_ns)
         self.create_function_with_collection(
             "on_deploy", "handler_code/ondeploy_basic_bucket_op.js",
             src_namespace=src_ns, meta_namespace=meta_ns,
             collection_bindings=["dst_bucket.{0}.rw".format(
                 self._ns(self.dst_bucket_name, self.on_deploy_collection_name))])
-        post_upgrade_handlers = ["sbm", "curl", "n1ql", "on_deploy"]
+        post_upgrade_handlers = ["sbm", "curl"] + (["n1ql"] if include_n1ql else []) + ["on_deploy"]
         # Optional: analytics and FTS handlers (require travel-sample)
         if include_fts_analytics:
             self.create_function_with_collection(
@@ -1025,7 +1134,7 @@ class EventingUpgrade(NewUpgradeBaseTest, EventingBaseTest):
         self.undeploy_function_by_name("n2n_crl")
         self.rest.delete_single_function("n2n_crl", self.function_scope)
 
-    def _run_full_mutation_cycle(self, include_fts_analytics=True):
+    def _run_full_mutation_cycle(self, include_fts_analytics=True, include_n1ql=True):
         """Load data, verify all handlers processed, delete data, verify cleanup."""
         doc_count = self.docs_per_day * 2016
         sbm_ns = self._ns(self.src_bucket_name, self.sbm_collection_name)
@@ -1036,7 +1145,8 @@ class EventingUpgrade(NewUpgradeBaseTest, EventingBaseTest):
         self.load_data_to_collection(doc_count, namespace=src_ns)
         # Verify existing handlers
         self._verify_doc_count(self._ns(self.dst_bucket_name, self.curl_collection_name), doc_count)
-        self._verify_doc_count(n1ql_ns, doc_count)
+        if include_n1ql:
+            self._verify_doc_count(n1ql_ns, doc_count)
         self._verify_doc_count(sbm_ns, doc_count * 2)
         # Verify FTS/analytics handlers if deployed
         if include_fts_analytics:
@@ -1055,7 +1165,8 @@ class EventingUpgrade(NewUpgradeBaseTest, EventingBaseTest):
             self.load(self.gens_load, buckets=dst_cleanup, verify_data=False, batch_size=self.batch_size, op_type='delete')
         # Verify all destinations are empty
         self._verify_doc_count(self._ns(self.dst_bucket_name, self.curl_collection_name), 0)
-        self._verify_doc_count(n1ql_ns, 0)
+        if include_n1ql:
+            self._verify_doc_count(n1ql_ns, 0)
         self._verify_doc_count(sbm_ns, doc_count)
         self._verify_doc_count("{0}._default._default".format(self.dst_bucket_name), 0)
         self._verify_doc_count("{0}._default._default".format(self.dst_bucket_name1), 0)
@@ -1071,7 +1182,7 @@ class EventingUpgrade(NewUpgradeBaseTest, EventingBaseTest):
         for name in self.all_handler_names:
             self.resume_handler_by_name(name)
 
-    def _run_pause_resume_cycle(self, include_fts_analytics=True):
+    def _run_pause_resume_cycle(self, include_fts_analytics=True, include_n1ql=True):
         """Pause all handlers, load data while paused, resume, verify processing."""
         doc_count = self.docs_per_day * 2016
         sbm_ns = self._ns(self.src_bucket_name, self.sbm_collection_name)
@@ -1085,7 +1196,8 @@ class EventingUpgrade(NewUpgradeBaseTest, EventingBaseTest):
         self._resume_all_handlers()
         # Verify handlers processed the mutations after resume
         self._verify_doc_count(self._ns(self.dst_bucket_name, self.curl_collection_name), doc_count)
-        self._verify_doc_count(self._ns(self.n1ql_bucket_name, self.n1ql_collection_name), doc_count)
+        if include_n1ql:
+            self._verify_doc_count(self._ns(self.n1ql_bucket_name, self.n1ql_collection_name), doc_count)
         self._verify_doc_count(sbm_ns, doc_count * 3)
         self._verify_doc_count("{0}._default._default".format(self.dst_bucket_name), doc_count)
         if include_fts_analytics:
