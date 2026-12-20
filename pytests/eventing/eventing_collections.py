@@ -188,4 +188,4 @@ class EventingCollections(EventingBaseTest):
             self.rest.create_function(body['appname'], body, self.function_scope)
         except Exception as e:
             self.log.info(e)
-            assert "ERR_SRC_MB_SAME" in str(e) and "source keyspace same as metadata keyspace" in str(e), True
+            assert "ERR_INVALID_REQUEST" in str(e) and "source keyspace same as metadata keyspace" in str(e), True

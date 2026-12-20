@@ -408,7 +408,12 @@ class EventingRecovery(EventingBaseTest):
             self.resume_function(body)
         # Wait for eventing to catch up with all the update mutations and verify results
         if not self.cancel_timer:
-            if self.is_sbm:
+            if self.is_expired:
+                if self.non_default_collection:
+                    self.verify_doc_count_collections("dst_bucket.dst_bucket.dst_bucket", 0)
+                else:
+                    self.verify_doc_count_collections("dst_bucket._default._default", 0)
+            elif self.is_sbm:
                 if self.non_default_collection:
                     self.verify_doc_count_collections("src_bucket.src_bucket.src_bucket",
                                                       self.docs_per_day * self.num_docs * 2)
@@ -1338,7 +1343,7 @@ class EventingRecovery(EventingBaseTest):
         self.kill_consumer(eventing_node)
         self.sleep(10)
         self.wait_for_handler_state(body['appname'], "deployed")
-        self.verify_doc_count_collections("default.scope0.collection1", 1)
+        self.verify_doc_count_collections("dst_bucket._default._default", 1)
         self.undeploy_and_delete_function(body)
 
     #MB-66217 

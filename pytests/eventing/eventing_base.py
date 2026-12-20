@@ -54,7 +54,7 @@ class EventingBaseTest(QueryHelperTests):
         if self.global_function_scope:
             self.function_scope = {"bucket": "*", "scope": "*"}
         else:
-            if self.use_single_bucket:
+            if self.use_single_bucket and hasattr(self, 'default_bucket_name'):
                 self.function_scope = {"bucket": self.default_bucket_name, "scope": self.scope_name}
             else:
                 if self.non_default_collection:
@@ -142,7 +142,7 @@ class EventingBaseTest(QueryHelperTests):
         fh.close()
         body['depcfg'] = {}
         body['depcfg']['buckets'] = []
-        if self.use_single_bucket:
+        if self.use_single_bucket and hasattr(self, 'default_bucket_name'):
             body['depcfg']['metadata_bucket'] = self.default_bucket_name
             body['depcfg']['metadata_scope'] = "_default"
             body['depcfg']['metadata_collection'] = "_default"
@@ -841,18 +841,27 @@ class EventingBaseTest(QueryHelperTests):
     def check_word_count_eventing_log(self, function_name, word, expected_count, return_count_only=False, bucket_name=None, scope_name=None, global_function=False):
         eventing_nodes = self.get_nodes_from_services_map(service_type="eventing", get_all_nodes=True)
         array_of_counts = []
-        path = ""
-        if global_function:
+        # Eventing log filenames aren't derived from the function name, and
+        # there's no <function_name> subdirectory under @eventing/ -- logs are
+        # grouped only by the function's deployed bucket/scope (or sit at the
+        # @eventing/ root for a globally-scoped function). Fall back to the
+        # function's actual function_scope when the caller doesn't specify one,
+        # instead of assuming a per-function directory that never exists.
+        if not global_function and bucket_name is None and hasattr(self, 'function_scope'):
+            if self.function_scope.get("bucket") == "*":
+                global_function = True
+            else:
+                bucket_name = self.function_scope.get("bucket")
+                scope_name = self.function_scope.get("scope")
+        if global_function or bucket_name is None:
             path = ""
-        elif bucket_name is None:
-            path += function_name
-        elif scope_name is None:
-            scope_name = "_default"
         else:
+            if scope_name is None:
+                scope_name = "_default"
             # Get bucket uuid
             uuid = self.rest.fetch_bucket_uuid(bucket_name)
             bucket_uuid = "b_" + uuid
-            path += bucket_uuid
+            path = bucket_uuid
             manifest = self.rest.get_bucket_manifest(bucket_name)
             # Find the scope ID for the specified scope
             scope_id = None
@@ -865,14 +874,14 @@ class EventingBaseTest(QueryHelperTests):
                 raise Exception("Scope '{}' not found in bucket '{}' manifest".format(scope_name, bucket_name))
 
         # Construct dynamic path using bucket UUID and scope ID
-        command = "cd /opt/couchbase/var/lib/couchbase/data/@eventing/{}".format(path) + " && cat * | grep -a " + shlex.quote(word) + " | wc -l"
+        command = "cd /opt/couchbase/var/lib/couchbase/data/@eventing/{}".format(path) + " && cat * | grep -a \""+word+"\" | wc -l"
 
         for eventing_node in eventing_nodes:
             shell = RemoteMachineShellConnection(eventing_node)
             count, error = shell.execute_non_sudo_command(command)
             self.log.info("count : {} and error : {} ".format(count,error))
             if isinstance(count, list):
-                count = int(count[0])
+                count = int(count[0]) if count else 0
             else:
                 count = int(count)
             log.info("Node : {0} , word count on : {1}".format(eventing_node.ip, count))
@@ -1302,7 +1311,7 @@ class EventingBaseTest(QueryHelperTests):
         if self.non_default_collection:
             metadata_bucket, metadata_scope, metadata_collection = [self.metadata_bucket_name] * 3
         else:
-            if self.use_single_bucket:
+            if self.use_single_bucket and hasattr(self, 'default_bucket_name'):
                 metadata_bucket = self.default_bucket_name
             else:
                 metadata_bucket = self.metadata_bucket_name
@@ -1310,7 +1319,7 @@ class EventingBaseTest(QueryHelperTests):
         return metadata_bucket, metadata_scope, metadata_collection
 
     def _create_bucket_scope_collections(self):
-        if self.use_single_bucket:
+        if self.use_single_bucket and hasattr(self, 'default_bucket_name'):
             self.collection_rest.create_scope(self.default_bucket_name, self.scope_name)
             for collection in self.collection_list:
                 self.collection_rest.create_collection(self.default_bucket_name, self.scope_name, collection)
