@@ -18,7 +18,9 @@ import argparse
 import get_jenkins_params as jenkins_api
 
 
-host = '172.23.120.87'
+host = OS.getenv('GB_HOST', '172.23.105.219')
+user = OS.getenv('GB_USER')
+password = OS.getenv('GB_PASS')
 bucket_name = 'rerun_jobs'
 
 
@@ -78,14 +80,13 @@ def build_args(build_version, executor_jenkins_job=False,
 def get_cluster():
     try:
         cluster = Cluster('couchbase://{}'.format(host))
-        authenticator = PasswordAuthenticator('Administrator',
-                                              'esabhcuoc')
+        authenticator = PasswordAuthenticator(user, password)
         cluster.authenticate(authenticator)
         return cluster
     except Exception:
         cluster = Cluster('couchbase://{}'.format(host),
                           ClusterOptions(PasswordAuthenticator(
-                              'Administrator', 'esabhcuoc')))
+                              user, password)))
         return cluster
 
 def get_bucket(cluster, name):
@@ -143,6 +144,9 @@ def find_rerun_job(args):
             name = args['name']
         version_build = args['build_version']
     if not name or not version_build:
+        return False, {}
+    if not user or not password:
+        print('GB_USER/GB_PASS not set. Skipping rerun lookup')
         return False, {}
     cluster = get_cluster()
     rerun_jobs = get_bucket(cluster, bucket_name)
@@ -206,6 +210,9 @@ def should_dispatch_job(os, component, sub_component, version,
     if gsi_type:
         doc_id = "{0}_{1}".format(doc_id, gsi_type)
     doc_id = "{0}_{1}".format(doc_id, version)
+    if not user or not password:
+        print('GB_USER/GB_PASS not set. Skipping rerun lookup')
+        return True
     cluster = get_cluster()
     rerun_jobs = get_bucket(cluster, bucket_name)
     user_name = "{0}-{1}%{2}".format(component, sub_component, version)
