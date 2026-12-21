@@ -1,5 +1,6 @@
 import random
 import subprocess
+from math import gcd
 from threading import Thread
 
 from basetestcase import BaseTestCase
@@ -181,12 +182,34 @@ class RebalanceHighOpsWithPillowFight(BaseTestCase):
             # Since its verified using check_dataloss_for_high_ops_loader inside the script its ok to skip here
             self.log.info("Total deleted from the datagen tool : {}".format(total_loaded))
 
+    def _pillowfight_threads(self, items, start_at, max_threads):
+        """
+        Pick the largest thread count <= max_threads for which
+        cbc-pillowfight --sequential writes every key in
+        [start_at, start_at + items).
+
+        Each thread owns items // threads keys and its sequential generator
+        advances by (start_at % per_thread) + 1 per op, wrapping within the
+        thread's range. Keys are skipped when items is not divisible by the
+        thread count, or when that stride shares a factor with per_thread
+        (e.g. -I 2000000 --start-at=2000000 -t 6 writes only every 3rd key).
+        """
+        for threads in range(max(1, max_threads), 0, -1):
+            if items % threads:
+                continue
+            per_thread = items // threads
+            if gcd(start_at % per_thread + 1, per_thread) == 1:
+                return threads
+        self.fail("No cbc-pillowfight thread count loads all {0} keys "
+                  "starting at {1}".format(items, start_at))
+
     def load(self, server, items, batch=1000, docsize=100, rate_limit=100000,
              start_at=0, custom_cmd=None):
         rest = RestConnection(server)
         import multiprocessing
 
-        num_threads = multiprocessing.cpu_count() // 2
+        num_threads = self._pillowfight_threads(
+            items, start_at, multiprocessing.cpu_count() // 2)
         num_cycles = int(items / batch * 1.5 / num_threads)
 
         cmd = "cbc-pillowfight -U couchbase://{0}/default -u Administrator -P password -I {1} -m {3} -M {3} -B {2} -c {5} --sequential --json -t {4} " \
