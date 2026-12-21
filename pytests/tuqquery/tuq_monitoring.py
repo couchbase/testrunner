@@ -100,7 +100,25 @@ class QueryMonitoringTests(QueryTests):
                                     % (self.servers[1].ip, self.servers[1].port))
         self.assertEqual(result['metrics']['resultCount'], 0)
 
+    def _ensure_default_test_collection(self):
+        """The completed_requests collection tests need default:default.test.test1. That keyspace is
+        only made by a suite_setUp with load_collections, which testrunner runs for the first test of
+        a conf only; when this test runs on its own (e.g. a rerun) there is no bucket or collection."""
+        if self.default_bucket_name not in [bucket.name for bucket in self.rest.get_buckets()]:
+            params = self._create_bucket_params(server=self.master, size=self.bucket_size,
+                                                replicas=self.num_replicas)
+            self.cluster.create_default_bucket(params)
+            self.sleep(10, "wait for bucket default")
+        self.run_cbq_query(query="CREATE SCOPE IF NOT EXISTS default:default.test")
+        self.run_cbq_query(query="CREATE COLLECTION IF NOT EXISTS default:default.test.test1")
+        self.with_retry(lambda: self.run_cbq_query(
+            query='SELECT RAW COUNT(*) FROM system:keyspaces WHERE `bucket` = "default" AND `scope` = "test" '
+                  'AND name = "test1"')['results'][0] == 1, eval=True, delay=2, tries=30)
+        self.run_cbq_query(query="DROP PRIMARY INDEX IF EXISTS ON default:default.test.test1")
+        self.run_cbq_query(query="delete from system:completed_requests")
+
     def test_collections_completed_request_full_path(self):
+        self._ensure_default_test_collection()
         self.run_cbq_query(query="CREATE PRIMARY INDEX ON default:default.test.test1")
         self.run_cbq_query(query="DROP PRIMARY INDEX on default:default.test.test1")
         results = self.run_cbq_query(query="select * from system:completed_requests")

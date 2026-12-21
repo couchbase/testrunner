@@ -237,8 +237,13 @@ class QueryUpdateStatsTests(QueryTests):
             try:
                 stats = self.run_cbq_query(query=update_stats)
                 # Check
-                histogram = self.run_cbq_query(query="SELECT `scope`, `collection`, `histogramKey` from `travel-sample`.`_system`.`_query` data WHERE type = 'histogram'")
-                self.assertEqual(histogram['results'],histogram_expected)
+                # Only this keyspace's histograms: travel-sample's other collections can hold
+                # histograms too (e.g. (meta().id) for inventory.airline), which are not part of this check.
+                histogram = self.run_cbq_query(
+                    query="SELECT `scope`, `collection`, `histogramKey` from `travel-sample`.`_system`.`_query` data "
+                          "WHERE type = 'histogram' AND `scope` = '{0}' AND `collection` = '{1}' "
+                          "ORDER BY `histogramKey`".format(self.scope, self.collection))
+                self.assertEqual(histogram['results'], histogram_expected)
                 # delete stats
                 delete = self.run_cbq_query(query="UPDATE STATISTICS `travel-sample` DELETE ALL")
             except Exception as e:
