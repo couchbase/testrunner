@@ -1367,7 +1367,8 @@ class BhiveVectorIndex(BaseSecondaryIndexingTests):
         self.bhive_composite_comparison = self.input.param("bhive_composite_comparison", False)
         index_node = self.get_nodes_from_services_map(service_type="index", get_all_nodes=False)
         rest = RestConnection(index_node)
-        rest.set_index_settings({"indexer.bhive.topNScan": 300})
+        # topNScan must cover the query LIMIT, else BHIVE reranks too few candidates and recall drops
+        rest.set_index_settings({"indexer.bhive.topNScan": max(300, self.scan_limit)})
         buckets = self._create_test_buckets(num_buckets=1)
         query_node = self.get_nodes_from_services_map(service_type="n1ql", get_all_nodes=False)
         for bucket in buckets:
@@ -3272,6 +3273,8 @@ class BhiveVectorIndex(BaseSecondaryIndexingTests):
 
         # Wait for system to stabilize before rebalance
         self.sleep(60, "Waiting for system to stabilize before rebalance")
+        # Indexer rejects rebalance while any index build is in progress
+        self.wait_until_indexes_online(defer_build=True)
 
         # Capture state before rebalance
         shard_list_before_rebalance = self.fetch_shard_id_list()
