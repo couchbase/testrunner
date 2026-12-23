@@ -62,7 +62,7 @@ except ImportError:
                                   "ssh connections to remote machines will fail!\n"))
 
 class RemoteMachineInfo(object):
-    def __init__(self):
+    def __init__(self, domain_lookup=None):
         self.type = ''
         self.ip = ''
         self.distribution_type = ''
@@ -73,6 +73,20 @@ class RemoteMachineInfo(object):
         self.cpu = ''
         self.disk = ''
         self.hostname = ''
+        self._domain = None
+        self._domain_lookup = domain_lookup
+
+    @property
+    def domain(self):
+        # "hostname -d" blocks until DNS answers or times out, so run it only
+        # when the domain is read, not on every SSH connection.
+        if self._domain is None and self._domain_lookup:
+            self._domain = self._domain_lookup()
+        return self._domain
+
+    @domain.setter
+    def domain(self, value):
+        self._domain = value
 
 
 class RemoteMachineProcess(object):
@@ -4130,7 +4144,7 @@ class RemoteMachineShellConnection(KeepRefs):
             arch = {'i686': "x86",
                     'i386': "x86"}.get(os_arch, os_arch)
 
-            info = RemoteMachineInfo()
+            info = RemoteMachineInfo(domain_lookup=self.get_domain)
             info.type = "Linux"
             info.distribution_type = os_distro
             info.architecture_type = arch
@@ -4144,7 +4158,6 @@ class RemoteMachineShellConnection(KeepRefs):
             info.disk = self.get_disk_info(mac=is_mac)
             info.ram = self.get_ram_info(mac=is_mac)
             info.hostname = self.get_hostname()
-            info.domain = self.get_domain()
             self.info = info
             if verbose:
                 log.info("extract_remote_info-->distribution_type: " + info.distribution_type + ", "
