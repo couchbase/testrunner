@@ -491,7 +491,7 @@ class QueryAdvisorTests(QueryTests):
         query3=f'SELECT airportname FROM `{self.bucket_name}` WHERE type = "airport" AND lower(city) = "nice" AND country = "France"'
 
         try:
-            start = self.run_cbq_query(query="SELECT ADVISOR({{'action': 'start', 'duration': '180s', 'profile': '{0}'}})".format(self.users[0]['id']), server=self.master)
+            start = self.run_cbq_query(query="SELECT ADVISOR({{'action': 'start', 'duration': '180s', 'profile': 'local:{0}'}})".format(self.users[0]['id']), server=self.master)
             session = start['results'][0]['$1']['session']
             # Run query as other user
             # results = self.curl_with_roles(query1)
@@ -521,7 +521,7 @@ class QueryAdvisorTests(QueryTests):
         query2=f'SELECT airportname FROM `{self.bucket_name}` WHERE type = "airport" AND lower(city) = "grenoble" AND country = "France"'
         query3=f'SELECT airportname FROM `{self.bucket_name}` WHERE type = "airport" AND lower(city) = "nice" AND country = "France"'
         try:
-            start = self.run_cbq_query(query="SELECT ADVISOR({{'action':'start', 'duration':'40m', 'profile': '{0}', 'query_count':5, 'response':'50ms'}})".format(self.users[0]['id']), server=self.master)
+            start = self.run_cbq_query(query="SELECT ADVISOR({{'action':'start', 'duration':'40m', 'profile': 'local:{0}', 'query_count':5, 'response':'50ms'}})".format(self.users[0]['id']), server=self.master)
             session = start['results'][0]['$1']['session']
             # Run query as other user
             results = self.run_cbq_query(query=query1, username=user_id, password=user_pwd, server=self.master)
