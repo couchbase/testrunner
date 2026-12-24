@@ -14,7 +14,8 @@ import httplib2
 import base64
 import time
 from datetime import datetime, timedelta
-from urllib.parse import urlparse, urlencode
+from urllib.parse import urlparse, urlencode, unquote
+import re
 import tempfile
 
 
@@ -4232,6 +4233,79 @@ class IcebergQueryTests(QueryTests):
             self.log.info(f"Got expected error after table deletion: {error_msg}")
         except Exception as e:
             self.log.info(f"Query correctly failed after table deletion: {str(e)}")
+
+    def test_iceberg_glue_rest_missing_data_file_fails_scan(self):
+        """
+        MB-74925 (related sub-bug): in ScanAndConvertParallelFiles -- the path used for
+        Glue/S3/GCS with a collection credential, and for AWS_GLUE_REST -- a worker's
+        non-cancellation read error was only logged, never sent to errorChan, so that
+        file's rows were silently dropped and the query succeeded with partial results
+        instead of failing.
+
+        Steps:
+        1. Re-create the Iceberg table partitioned by country, so it writes one data file
+           per partition (under data/country=<value>/) instead of one file for the table.
+        2. Pick a data file of the current snapshot -- only files under a country=
+           partition directory; data/ also holds the files of the table before it was
+           re-created, which are no longer in the snapshot and are never read.
+        3. Read that partition's rows before deleting the file (a column query, so the
+           data file is opened; COUNT(*) can be answered from Iceberg metadata alone).
+        4. Delete the file in S3 and run a full-scan column query: the fix must surface a
+           query error, not a silent success with fewer rows.
+        """
+        self.assertEqual(self.catalog_type, "AWS_GLUE_REST",
+                         "This test targets the AWS_GLUE_REST scan path named in MB-74925")
+        coll = self.external_collection_name
+        params = {"timeout": "120s"}
+
+        self.log.info("Re-creating the Iceberg table partitioned by country for multiple data files")
+        self.iceberg_util.create_iceberg_table(
+            catalog_type=self.catalog_type, data=self.sample_data, partitioned_field=["country"])
+        time.sleep(15)  # Glue metadata propagation, as _provision_iceberg_table does for this catalog
+
+        # Full read of a column before the delete: every data file is opened.
+        before = self.run_cbq_query(f"SELECT RAW id FROM {coll}", query_params=params)
+        self.assertFalse(before.get('errors'), f"Unexpected errors before deleting a file: {before.get('errors')}")
+        self.assertEqual(len(before['results']), self.initial_doc_count,
+                         f"Expected {self.initial_doc_count} rows from the partitioned table before deleting a file")
+
+        state = self.iceberg_util.state
+        prefix = f"{state.database_name}.db/{state.table_name}/data/"
+        objects = state.s3_client.list_objects_v2(Bucket=state.iceberg_bucket, Prefix=prefix)
+        all_files = [obj["Key"] for obj in objects.get("Contents", []) if obj["Key"].endswith(".parquet")]
+        # Only files of the current (partitioned) snapshot live under data/country=<value>/.
+        snapshot_files = [k for k in all_files if re.search(r"/data/country=[^/]+/", k)]
+        self.assertGreater(len(snapshot_files), 1,
+                           f"Expected data files under country= partition directories, got {all_files}")
+
+        deleted_key = snapshot_files[0]
+        country = unquote(re.search(r"/data/country=([^/]+)/", deleted_key).group(1))
+        partition_query = f'SELECT RAW id FROM {coll} WHERE country = "{country}"'
+        part_before = self.run_cbq_query(partition_query, query_params=params)
+        self.assertFalse(part_before.get('errors'), f"Unexpected errors reading partition {country}: {part_before.get('errors')}")
+        part_rows = len(part_before['results'])
+        self.assertGreater(part_rows, 0, f"Partition country={country} returned no rows before the delete")
+        self.log.info(f"Partition country={country}: {part_rows} rows; deleting {deleted_key}")
+        state.s3_client.delete_object(Bucket=state.iceberg_bucket, Key=deleted_key)
+
+        self.log.info("Full-scan column query after deleting a data file of the current snapshot")
+        try:
+            after = self.run_cbq_query(f"SELECT RAW id FROM {coll}", query_params=params)
+        except CBQError as e:
+            self.log.info(f"Query correctly failed after deleting a data file: {str(e)}")
+            return
+        errors = after.get('errors') or []
+        if errors:
+            self.log.info(f"Got expected error after deleting a data file: {errors[0].get('msg', '')}")
+            return
+        got = len(after['results'])
+        if got < self.initial_doc_count:
+            self.fail(f"MB-74925: query succeeded with no errors after deleting {deleted_key} -- got "
+                      f"{got} of {self.initial_doc_count} rows ({self.initial_doc_count - got} missing; the "
+                      f"deleted file held rows of country={country}, {part_rows} rows). A per-file read "
+                      f"error was silently dropped instead of failing the query")
+        self.fail(f"Query returned all {got} rows after deleting {deleted_key}: the deleted file was not "
+                  f"read, so the test did not exercise the missing-file path")
 
     def test_iceberg_file_formats(self):
         """
