@@ -3054,6 +3054,163 @@ class QuerySanityTests(QueryTests):
             self.assertTrue(plan["~children"][0]["index"] == "#primary",
                             "Type should be #primary, but is: %s" % plan["~children"][0]["index"])
 
+    def test_explain_statement_type(self):
+        """MB-76409: EXPLAIN output carries a top-level statementType holding
+        the type of the explained statement. Loads known documents, EXPLAINs
+        statements that read and write them, checks each EXPLAIN document, and
+        checks that EXPLAIN ran none of the statements."""
+        self.fail_if_no_buckets()
+        # First build with the fix on each release line.
+        fixed_in = {(8, 0): ((8, 0, 6), 7045), (8, 5): ((8, 5, 1), 2055), (8, 6): ((8, 6, 0), 1078)}
+        version = str(self.rest.get_nodes_versions()[0])
+        match = re.match(r"(\d+)\.(\d+)\.(\d+)-(\d+)", version)
+        if match:
+            ver = tuple(int(x) for x in match.groups()[:3])
+            build = int(match.group(4))
+            line = ver[:2]
+            if line in fixed_in:
+                has_fix = (ver, build) >= fixed_in[line]
+            else:
+                has_fix = line > max(fixed_in)
+            if not has_fix:
+                self.skipTest("MB-76409 is not fixed in %s" % version)
+
+        bucket = self.buckets[0].name
+        ks = "default:`%s`" % bucket
+        coll = "default:`%s`.`_default`.`_default`" % bucket
+        new_key = "mb76409_new"
+        func = "mb76409_ef"
+        failures = []
+
+        def snapshot():
+            # Fingerprint of the employee documents setUp loaded.
+            res = self.run_cbq_query("SELECT COUNT(*) AS docs, SUM(test_rate) AS rate_sum, "
+                                     "SUM(CASE WHEN test_rate = 999 THEN 1 ELSE 0 END) AS rate_999, "
+                                     "COUNT(DISTINCT job_title) AS titles FROM %s" % ks)
+            row = res["results"][0]
+            res = self.run_cbq_query("SELECT META().id AS id, d.* FROM %s AS d USE KEYS ['%s', '%s']"
+                                     % (ks, key0, key1))
+            row["targets"] = sorted(res["results"], key=lambda d: d["id"])
+            return row
+
+        def names(query):
+            try:
+                return self.run_cbq_query(query)["results"]
+            except CBQError as ex:
+                self.log.info("side-effect check not available: %s: %s" % (query, ex))
+                return []
+
+        # Use the employee dataset setUp loaded, and pick two real documents to target.
+        res = self.run_cbq_query("SELECT RAW META().id FROM %s WHERE job_title = 'Engineer' "
+                                 "ORDER BY META().id LIMIT 2" % ks)
+        self.assertEqual(len(res["results"]), 2, "employee dataset not loaded in %s: %s" % (bucket, res))
+        key0, key1 = res["results"]
+        self.run_cbq_query("DELETE FROM %s USE KEYS '%s'" % (ks, new_key))
+
+        try:
+            # An inline function for EXPLAIN FUNCTION and EXPLAIN EXECUTE FUNCTION.
+            self.run_cbq_query("CREATE OR REPLACE FUNCTION %s() LANGUAGE INLINE AS "
+                               "(SELECT RAW d.name FROM %s AS d WHERE d.job_title = 'Engineer')" % (func, ks))
+
+            before = snapshot()
+            self.log.info("dataset before EXPLAINs: %s" % {k: v for k, v in before.items() if k != "targets"})
+            self.assertTrue(before["docs"] > 0 and before["rate_999"] == 0, "unexpected dataset: %s" % before)
+            self.assertEqual([d["id"] for d in before["targets"]], sorted([key0, key1]))
+
+            # Statements every build with the fix must explain.
+            required = [
+                ("SELECT name, join_yr FROM %s WHERE job_title = 'Engineer' ORDER BY name" % ks, "SELECT"),
+                ("INSERT INTO %s (KEY, VALUE) VALUES ('%s', {'name': 'mb76409', 'test_rate': 999})" % (ks, new_key), "INSERT"),
+                ("UPSERT INTO %s (KEY, VALUE) VALUES ('%s', {'name': 'mb76409', 'test_rate': 999})" % (ks, key0), "UPSERT"),
+                ("UPDATE %s SET test_rate = 999 WHERE job_title = 'Engineer'" % ks, "UPDATE"),
+                ("DELETE FROM %s WHERE job_title = 'Engineer'" % ks, "DELETE"),
+                ("MERGE INTO %s AS t USING [{'id': '%s'}] AS s ON META(t).id = s.id "
+                 "WHEN MATCHED THEN UPDATE SET t.test_rate = 999" % (ks, key1), "MERGE"),
+                ("INFER %s WITH {'sample_size': 100}" % ks, "INFER"),
+                ("CREATE INDEX ix_mb76409 ON %s(job_title, join_yr)" % ks, "CREATE_INDEX"),
+                ("CREATE PRIMARY INDEX ix_mb76409_p ON %s" % ks, "CREATE_PRIMARY_INDEX"),
+                ("BEGIN WORK", "START_TRANSACTION"),
+            ]
+            # Other statement kinds: if EXPLAIN accepts them, the type must match.
+            optional = [
+                ("UPDATE STATISTICS FOR %s(job_title)" % ks, "UPDATE_STATISTICS"),
+                ("CREATE SCOPE default:`%s`.mb76409_s" % bucket, "CREATE_SCOPE"),
+                ("CREATE COLLECTION default:`%s`.`_default`.mb76409_c" % bucket, "CREATE_COLLECTION"),
+                ("CREATE SEQUENCE default:`%s`.`_default`.mb76409_seq" % bucket, "CREATE_SEQUENCE"),
+                ("CREATE FUNCTION mb76409_f() { 1 }", "CREATE_FUNCTION"),
+                ("EXECUTE FUNCTION %s()" % func, "EXECUTE_FUNCTION"),
+                ("CREATE USER mb76409_u PASSWORD 'password'", "CREATE_USER"),
+                ("GRANT query_select ON %s TO mb76409_u" % coll, "GRANT_ROLE"),
+                ("COMMIT WORK", "COMMIT"),
+            ]
+
+            def check(stmt, expected, must_explain):
+                try:
+                    res = self.run_cbq_query("EXPLAIN " + stmt)
+                except CBQError as ex:
+                    if must_explain:
+                        failures.append("%s: EXPLAIN failed: %s" % (stmt, ex))
+                    else:
+                        self.log.info("skipping %s: EXPLAIN not accepted: %s" % (stmt, ex))
+                    return
+                if len(res["results"]) != 1:
+                    failures.append("%s: expected 1 EXPLAIN document, got %s" % (stmt, len(res["results"])))
+                    return
+                doc = res["results"][0]
+                actual = doc.get("statementType")
+                self.log.info("EXPLAIN %s -> statementType=%s" % (stmt, actual))
+                if actual != expected:
+                    failures.append("%s: statementType %r, expected %r (keys %s)"
+                                    % (stmt, actual, expected, sorted(doc.keys())))
+                plan = doc.get("plan")
+                if not isinstance(plan, dict) or "#operator" not in plan:
+                    failures.append("%s: plan missing or has no #operator: %s" % (stmt, plan))
+                if " ".join(str(doc.get("text", "")).split()) != " ".join(stmt.split()):
+                    failures.append("%s: text is %r" % (stmt, doc.get("text")))
+
+            for stmt, expected in required:
+                check(stmt, expected, True)
+            for stmt, expected in optional:
+                check(stmt, expected, False)
+
+            # EXPLAIN FUNCTION is a different statement and must not gain statementType.
+            try:
+                res = self.run_cbq_query("EXPLAIN FUNCTION %s" % func)
+                for doc in res["results"]:
+                    if "statementType" in doc:
+                        failures.append("EXPLAIN FUNCTION returned statementType %r" % doc["statementType"])
+            except CBQError as ex:
+                self.log.info("EXPLAIN FUNCTION not accepted: %s" % ex)
+
+            # EXPLAIN must not have run any of the statements above.
+            after = snapshot()
+            if after != before:
+                failures.append("employee documents changed by EXPLAIN: before %s, after %s" % (before, after))
+            res = self.run_cbq_query("SELECT RAW META().id FROM %s USE KEYS '%s'" % (ks, new_key))
+            if res["results"]:
+                failures.append("EXPLAIN INSERT wrote document %s" % new_key)
+            side_effects = {
+                "index": "SELECT RAW name FROM system:indexes WHERE name LIKE 'ix_mb76409%'",
+                "scope": "SELECT RAW name FROM system:scopes WHERE `bucket` = '%s' AND name = 'mb76409_s'" % bucket,
+                "collection": "SELECT RAW name FROM system:keyspaces WHERE name = 'mb76409_c'",
+                "sequence": "SELECT RAW name FROM system:sequences WHERE name = 'mb76409_seq'",
+                "function": "SELECT RAW identity.name FROM system:functions WHERE identity.name = 'mb76409_f'",
+                "user": "SELECT RAW id FROM system:user_info WHERE id = 'mb76409_u'",
+            }
+            for kind, query in side_effects.items():
+                found = names(query)
+                if found:
+                    failures.append("EXPLAIN created %s %s" % (kind, found))
+        finally:
+            cleanup = ["DELETE FROM %s USE KEYS '%s'" % (ks, new_key), "DROP FUNCTION %s" % func]
+            for query in cleanup:
+                try:
+                    self.run_cbq_query(query)
+                except CBQError as ex:
+                    self.log.info("cleanup %s failed: %s" % (query, ex))
+
+        self.assertEqual(failures, [], "\n".join(failures))
+
     ##############################################################################################
     #
     #   EXPLAIN WITH A PARTICULAR INDEX
