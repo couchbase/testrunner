@@ -2843,7 +2843,8 @@ class GSIUtils(object):
                                 scan_sparse_vec),
                             partition_by_fields=['type']))
 
-        # 4. Composite: vector leading, multiple scalars, partitioned by vector (matches shoe: leading_vec_partitioned)
+        # 4. Composite: vector leading, multiple scalars, partitioned by doc id. Partition keys must be immutable and
+        # tests mutate the vector field, so do not partition by it
         definitions_list.append(
             QueryDefinition(index_name=index_name_prefix + 'leading_vec_partitioned',
                             index_fields=[f'{sparse_vecfield} SPARSE VECTOR', 'brand', 'country'],
@@ -2855,7 +2856,7 @@ class GSIUtils(object):
                                 f"meta().id, {sparse_vecfield}, {scan_sparse_vec}, country",
                                 "size < 6 AND country = 'USA'",
                                 scan_sparse_vec),
-                            partition_by_fields=[f'{sparse_vecfield}']))
+                            partition_by_fields=['meta().id']))
 
         self.batch_size = len(definitions_list)
         return definitions_list
