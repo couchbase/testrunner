@@ -8796,6 +8796,8 @@ class GSIEncryptionAtRestStaticTopology(GSIEncryptionAtRestBase, BaseSecondaryIn
         index_nodes = self.verify_prerequisites()
         if not self.bhive_index:
             self.skipTest("Needs vector indexes. Set bhive_index=True")
+        if self.gsi_type == "memory_optimized":
+            self.skipTest("Needs plasma: vector indexes are not supported on MOI")
         bucket_name = self.test_bucket
 
         select_queries = self._create_bucket_with_indexes(bucket_name, index_nodes, 'cb_')
