@@ -18,7 +18,9 @@ from pytests.fts.vector_dataset_generator.vector_dataset_loader import GoVectorL
 from pytests.fts.vector_dataset_generator.vector_dataset_generator import VectorDataset
 import struct
 import base64
-from pytests.fts.fts_base import QUERY
+import os
+from pytests.fts.fts_base import QUERY, JAVA_SDK_CLIENT_JAR
+from scripts.java_sdk_setup import JavaSdkSetup
 
 
 class FTSCallable:
@@ -62,6 +64,14 @@ class FTSCallable:
         self.collections = collections
         self.collection_index = collection_index
         self.create_gen = None
+        # A collection-scoped load goes through SDKLoadDocumentsTask, which
+        # shells out to the java_sdk_client jar. FTSBaseTest.setUp builds it,
+        # but callers outside that hierarchy (UpgradeTests post-upgrade
+        # _test_create_*_collection_index) never ran that, so the load died
+        # with "java sdk client jar not found".
+        if self.collection_index and not os.path.exists(JAVA_SDK_CLIENT_JAR):
+            self.log.info("Building java_sdk_client jar via JavaSdkSetup")
+            JavaSdkSetup()
         if self.compare_es and not self.elastic_node:
             raise Exception(
                 "compare_es is set but the .ini declares no elastic search "

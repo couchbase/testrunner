@@ -108,6 +108,8 @@ class UpgradeTests(NewUpgradeBaseTest):
             else:
                 set_services = self.initial_services(initial_services_setting)
                 for i in range(1, len(set_services)):
+                    self._adjust_quotas_for_node(self.servers[i],
+                                                 services=set_services[i])
                     self.cluster.rebalance([self.servers[0]],
                                            [self.servers[i]],
                                            [],
@@ -716,7 +718,7 @@ class UpgradeTests(NewUpgradeBaseTest):
                     free_node_in = list(free_nodes.values())
                 self.log.info("<<<=== rebalance_in node {0} with services {1}"\
                                       .format(free_node_in, service_in[0]))
-                self._adjust_quotas_for_node(free_node_in[0])
+                self._adjust_quotas_for_node(free_node_in[0], services=service_in[0])
                 rebalance = \
                        self.cluster.async_rebalance(self.servers[:self.nodes_init],
                                                                       free_node_in,
@@ -750,32 +752,58 @@ class UpgradeTests(NewUpgradeBaseTest):
         if rebalance_in and queue is not None:
             queue.put(True)
 
-    def _adjust_quotas_for_node(self, node):
+    # pools/default quota key for each service that has one (n1ql has none).
+    SERVICE_QUOTA_KEYS = {'kv': 'memoryQuota', 'index': 'indexMemoryQuota',
+                          'fts': 'ftsMemoryQuota', 'cbas': 'cbasMemoryQuota',
+                          'eventing': 'eventingMemoryQuota'}
+
+    def _adjust_quotas_for_node(self, node, services=None):
         """
-        Before adding a new node to the cluster, check if the cluster's combined
-        KV + FTS memory quotas exceed the new node's mcdMemoryReserved.  If they
-        do, lower the quotas (and any oversized bucket quotas) so the join succeeds.
-        This prevents the "Prepare join failed. … Total quota is Xmb … maximum
-        allowed quota for the node is Ymb" error on smaller/differently-sized nodes.
+        Before adding a new node to the cluster, check whether the quotas of the
+        services it will run fit within what ns_server allows on that node. If
+        they do not, lower the KV (and FTS) quota, and any bucket quotas, so the
+        join succeeds. This prevents "Prepare join failed. … Total quota is Xmb
+        (services: …), maximum allowed quota for the node is Ymb".
+
+        services: the services the node joins with (e.g. "kv,index,n1ql" or a
+        list). Without it, only KV + FTS are counted, as before.
         """
         try:
             node_info = RestConnection(node).get_nodes_self()
-            node_max = int(node_info.mcdMemoryReserved)
+            # ns_server caps the joining node's total quota at 80% of its
+            # mcdMemoryReserved (3890MB -> "maximum allowed quota for the node
+            # is 3112MB"), not at mcdMemoryReserved itself.
+            node_max = int(int(node_info.mcdMemoryReserved) * 0.8)
         except Exception as ex:
             self.log.warning("Cannot get memory info for node {}: {}".format(node.ip, ex))
             return
+        if isinstance(services, str):
+            services = services.replace("-", ",").split(",")
+        services = [s.strip() for s in (services or ['kv', 'fts']) if s.strip()]
         rest = RestConnection(self.master)
         pools = rest.get_pools_default()
-        kv_quota = pools.get('memoryQuota', 0)
-        fts_quota = pools.get('ftsMemoryQuota', 0)
-        if kv_quota + fts_quota <= node_max:
+        kv_quota = pools.get('memoryQuota', 0) or 0
+        fts_quota = pools.get('ftsMemoryQuota', 0) or 0
+        # The join check counts the quota of every service the node joins
+        # with: KV-only master (kv 2605) + a "kv,index,n1ql" node (index 512)
+        # = 3117 > 3112 failed an identical 4GB node in UpgradeTests.setUp.
+        # pools/default also reports quotas for services nobody runs, so only
+        # count the ones this node will run.
+        other_quota = sum(pools.get(self.SERVICE_QUOTA_KEYS[s], 0) or 0
+                          for s in services
+                          if s in self.SERVICE_QUOTA_KEYS and s not in ('kv', 'fts'))
+        counted_kv = kv_quota if 'kv' in services else 0
+        counted_fts = fts_quota if 'fts' in services else 0
+        if counted_kv + counted_fts + other_quota <= node_max:
             return
-        new_fts = min(fts_quota, 512)
-        new_kv = max(256, node_max - new_fts - 100)
+        new_fts = min(fts_quota, 512) if 'fts' in services else fts_quota
+        new_kv = max(256, node_max - (new_fts if 'fts' in services else 0)
+                     - other_quota - 100)
         self.log.info(
-            "Node {} mcdMemoryReserved={}MB < cluster kv+fts={}MB; "
+            "Node {} ({}) max quota={}MB < required {}MB; "
             "adjusting quotas: kv {} -> {}, fts {} -> {}".format(
-                node.ip, node_max, kv_quota + fts_quota,
+                node.ip, ",".join(services), node_max,
+                counted_kv + counted_fts + other_quota,
                 kv_quota, new_kv, fts_quota, new_fts))
         for bucket in rest.get_buckets():
             rest.change_bucket_props(bucket, ramQuotaMB=new_kv)

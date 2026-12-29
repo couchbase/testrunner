@@ -365,6 +365,18 @@ class UpgradeFTS(NewUpgradeBaseTest):
             log.error("Need to have more than one FTS nodes in cluster")
             self.fail()
 
+        # The services map does not preserve self.servers order, so
+        # kv_nodes[0] is not necessarily the master. Phase 3 must take out a
+        # non-master KV node and phase 4 the master; picking them by list
+        # position once made phase 3 eject the master and then ask it to
+        # add itself back (ServerSelfJoinException).
+        kv_master = next((node for node in kv_nodes if node.ip == self.master.ip), None)
+        kv_non_master = [node for node in kv_nodes if node.ip != self.master.ip]
+        if kv_master is None or not kv_non_master:
+            self.fail(f"test_online_upgrade needs the master ({self.master.ip}) plus at "
+                      f"least one other KV node; KV nodes are "
+                      f"{[node.ip for node in kv_nodes]}")
+
         fts_callable = FTSCallable(self.servers, es_validate=False, es_reset=False)
         fts_callable.load_data(100000)
         fts_query = {"query": "dept:Engineering"}
@@ -468,9 +480,9 @@ class UpgradeFTS(NewUpgradeBaseTest):
         if len(errors) > 0:
             full_fts_upgrade_errors['_test_backup_restore'] = errors
 
-        # Phase 3: Rebalance out KV node 1, upgrade, rebalance back in
+        # Phase 3: Rebalance out a non-master KV node, upgrade, rebalance back in
         nodes_out.clear()
-        nodes_out.append(kv_nodes[1])
+        nodes_out.append(kv_non_master[0])
         with FTSConcurrentWorkload(self, index=pre_upgrade_idx, driver=fts_callable,
                                    label="phase 3 KV node 1 rebalance-out") as workload:
             rebalance = self.cluster.async_rebalance(self.servers[:self.nodes_init], [], nodes_out)
@@ -496,13 +508,13 @@ class UpgradeFTS(NewUpgradeBaseTest):
             rebalance.result()
         workload_errors.extend(workload.errors)
 
-        # Phase 4: Rebalance out KV node 0 (master), upgrade, rebalance back in
+        # Phase 4: Rebalance out the KV master, upgrade, rebalance back in
         nodes_out.clear()
-        nodes_out.append(kv_nodes[0])
+        nodes_out.append(kv_master)
         # CBQE-9162: the KV workload loads through its driver's first node, and
         # fts_callable's first node is the master this phase removes. Drive the
         # phase 4 workloads from the nodes that stay in the cluster.
-        phase4_driver = FTSCallable([node for node in self.servers if node.ip != kv_nodes[0].ip],
+        phase4_driver = FTSCallable([node for node in self.servers if node.ip != kv_master.ip],
                                     es_validate=False, es_reset=False)
         with FTSConcurrentWorkload(self, index=pre_upgrade_idx, driver=phase4_driver,
                                    label="phase 4 KV master rebalance-out") as workload:
@@ -510,8 +522,14 @@ class UpgradeFTS(NewUpgradeBaseTest):
             rebalance.result()
         workload_errors.extend(workload.errors)
 
-        del self.servers[0]
-        self.master = self.servers[1]
+        # Drive the rebalance-in from a KV node that stayed in the cluster.
+        master_pos = next(i for i, node in enumerate(self.servers)
+                          if node.ip == kv_master.ip)
+        del self.servers[master_pos]
+        self.servers.insert(0, self.servers.pop(
+            next(i for i, node in enumerate(self.servers)
+                 if node.ip == kv_non_master[0].ip)))
+        self.master = self.servers[0]
 
         upgrade_th = self._async_update(self.upgrade_to, nodes_out)
         for th in upgrade_th:
@@ -529,7 +547,7 @@ class UpgradeFTS(NewUpgradeBaseTest):
         # CBQE-9162: the old master is back in the cluster. self.cb_cluster
         # resolves nodes from this same list, so leaving it out drops its
         # vbuckets from every collection doc count (and from tearDown).
-        self.servers.insert(0, kv_nodes[0])
+        self.servers.insert(0, kv_master)
 
         errors = self._test_create_single_collection_index()
         if len(errors) > 0:

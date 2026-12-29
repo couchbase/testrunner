@@ -582,7 +582,9 @@ class FTSServerGroups(FTSBaseTest, NewUpgradeBaseTest):
     def build_cluster(self):
         sg_structure = self._input.param("server_groups", None)
         server_groups = sg_structure.split("|")
-        available_kv_nodes = self._cb_cluster.get_kv_nodes()
+        master_ip = self._cb_cluster.get_master_node().ip
+        available_kv_nodes = sorted(self._cb_cluster.get_kv_nodes(),
+                                    key=lambda node: node.ip != master_ip)
         available_fts_nodes = self._cb_cluster.get_fts_nodes()
 
         for server_group in server_groups:

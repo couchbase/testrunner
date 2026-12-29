@@ -1187,8 +1187,18 @@ class FTSIndex:
         fts_map, self.es_custom_map = cm_gen.get_map()
         self.smart_query_fields = cm_gen.get_smart_query_fields()
         print((self.smart_query_fields))
+        # build_custom_index_params() returns a fresh params block with no
+        # doc_config. A scoped index created with
+        # doc_config.mode=scope.collection.type_field would then be updated
+        # in the default type_field mode, which FTS rejects as a scope change
+        # ("changing a scoped index's bucket/scope name is NOT allowed").
+        # Carry the existing doc_config across the remap.
+        prev_doc_config = (self.index_definition.get('params') or {}).get('doc_config')
         self.index_definition['params'] = self.build_custom_index_params(
             fts_map)
+        if prev_doc_config:
+            self.index_definition['params']['doc_config'] = \
+                copy.deepcopy(prev_doc_config)
         if self.num_custom_analyzers > 0:
             custom_analyzer_def = cm_gen.build_custom_analyzer()
             self.index_definition["params"]["mapping"]["analysis"] = \
@@ -2564,6 +2574,7 @@ class CouchbaseCluster:
         self.modify_memory_quotas = TestInputSingleton.input.param("modify_memory_quotas", False)
         self.hierarchical = TestInputSingleton.input.param("hierarchical", False)
         self.__separate_nodes_on_services()
+        self.__fitted_quotas = None
         if for_upgrade:
             self.__set_fts_ram_quota_for_upgrade()
         else:
@@ -2651,6 +2662,7 @@ class CouchbaseCluster:
                 fitted["kv"], fitted["fts"], fitted["index"])
             rest.modify_memory_quota(kv_quota=kv_quota, fts_quota=fts_quota,
                                      index_quota=index_quota)
+            self.__fitted_quotas = (kv_quota, fts_quota, index_quota)
         except Exception as ex:
             print(f"Error setting memory quota for the cluster.\nSource : fts_base.py.\nError : {ex}\n")
 
@@ -2977,6 +2989,23 @@ class CouchbaseCluster:
         self.__ensure_couchbase_alive(
             list(self.__nodes) + list(available_nodes))
         self.__init_nodes()
+        # __init_nodes() re-POSTs the master's default KV quota (ini/80% of
+        # RAM), undoing the kv/fts/index split __set_fts_ram_quota fitted to
+        # the smallest node. kv+fts then overshoots and the first kv,fts node
+        # is refused at join: "Total quota is 4341MB (services: fts, kv),
+        # maximum allowed quota for the node ... is 3115MB".
+        if self.__fitted_quotas:
+            kv_quota, fts_quota, index_quota = self.__fitted_quotas
+            self.__log.info("Re-applying fitted quotas after node init: "
+                            "kv=%s fts=%s index=%s"
+                            % (kv_quota, fts_quota, index_quota))
+            RestConnection(self.__master_node).modify_memory_quota(
+                kv_quota=kv_quota, fts_quota=fts_quota,
+                index_quota=index_quota)
+            # Bucket sizing reads get_mem_quota(); keep it within the kv
+            # quota actually in force or bucket creation overshoots it.
+            if not self.__mem_quota or kv_quota < self.__mem_quota:
+                self.__mem_quota = kv_quota
         if available_nodes:
             nodes_to_add = []
             node_services = []
@@ -7910,9 +7939,25 @@ class FTSBaseTest(unittest.TestCase):
         if index_partitions:
             exp_num_pindexes = max(exp_num_pindexes, index_partitions)
 
-        total_pindexes = 0
-        for node in list(nodes_partitions.keys()):
-            total_pindexes += nodes_partitions[node]['pindex_count']
+        # The plan is read from a random FTS node. Straight after a rebalance
+        # that can be the node just added, whose copy of the plan may still be
+        # partial (134583: 6 of 11 pindexes, read seconds after rebalance-in
+        # reported done, from the new node). Re-read for a while before failing;
+        # a plan that never fills in still fails below.
+        plan_settle_timeout = int(TestInputSingleton.input.param(
+            "plan_settle_timeout", 120))
+        settle_start = time.time()
+        while True:
+            total_pindexes = 0
+            for node in list(nodes_partitions.keys()):
+                total_pindexes += nodes_partitions[node]['pindex_count']
+            if total_pindexes == exp_num_pindexes or \
+                    time.time() - settle_start > plan_settle_timeout:
+                break
+            self.sleep(10, "Plan for %s shows %s pindexes, expecting %s; "
+                           "waiting for it to settle"
+                       % (index.name, total_pindexes, exp_num_pindexes))
+            nodes_partitions = self.populate_node_partition_map(index)
         if total_pindexes != exp_num_pindexes:
             self.fail("Number of pindexes for %s is %s while"
                         " expected value is %s" % (index.name,
