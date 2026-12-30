@@ -2381,22 +2381,28 @@ class Scan_Report(FileBasedRebalance):
 
     def test_scan_report_slow_gsi_connection(self):
         """
-        Scan Report for slow scans caused by latency in establishing or
-        communicating with the GSI server.
+        Scan Report for slow scans caused by latency in communicating with the
+        GSI server.
 
-        Introduces targeted network delay on indexer nodes (port 9102 – the
-        GSI scan service port) using tc/netem so that only client-to-indexer
-        scan traffic is affected. Validates that scan reports reflect the
-        added latency in the getseqnos/fetchseqnos timing fields.
+        The scan report's srvr_ns timings cover only the indexer's own handling
+        of a request (Index Scan Report KB); client_ns, which would carry the
+        client side of a scan, is not populated in this release. A slow
+        connection therefore shows up in the query's IndexScan servTime while
+        the report's timings stay small for scans whose result is small. For
+        large results the indexer blocks writing to the slow connection, so
+        their report timings vary and are only logged.
 
         Steps:
         1. Create scalar indexes (num_replica=1) across all namespaces.
-        2. Run baseline scans and capture scan report timing.
-        3. Add 200ms network delay on port 9102 on every indexer node.
-        4. Re-run the same scans and capture scan reports.
-        5. Validate scan reports exist, have correct structure, and that
-           total timing is present and elevated vs baseline.
-        6. Remove the network delay.
+        2. Run baseline scans: validate the scan reports and record each
+           query's IndexScan servTime.
+        3. Add a 200ms delay on traffic to port 9101 (the GSI scan port) on a
+           query node without the index service, and run the scans from it.
+        4. Validate the scan reports under the delay (concise and detailed).
+        5. Check every query's IndexScan servTime rose by most of the delay,
+           and the scan report total of every scan returning at most 100 rows
+           stayed well below it.
+        6. Remove the delay.
         """
         buckets = self.create_test_buckets(num_buckets=1)
         query_node = self.get_nodes_from_services_map(service_type="n1ql", get_all_nodes=False)
@@ -2434,119 +2440,113 @@ class Scan_Report(FileBasedRebalance):
         for definition in all_definitions:
             self.log.info(f"Index {definition.index_name} created successfully and is online")
 
+        # A scan served by an indexer on the query node itself would stay on loopback and miss the delay
+        index_ips = {node.ip for node in index_nodes}
+        delay_node = next((node for node in self.get_nodes_from_services_map(service_type="n1ql", get_all_nodes=True)
+                           if node.ip not in index_ips), None)
+        if delay_node is None:
+            self.fail("Test requires a query node without the index service")
+        self.n1ql_rest = RestConnection(delay_node)
+        self.log.info(f"Running scans from query node {delay_node.ip}")
+        delay_ms = 200
+
         self.log.info("=== Phase 1: Baseline scans ===")
-        baseline_reports = self._run_scans_and_validate(
-            all_scalar_selects , runDetailed=True,
+        self._run_scans_and_validate(
+            all_scalar_selects, runDetailed=True,
             index_names=all_scalar_index_names,
             keep_query_alignment=True
         )
+        baseline_serv_times = [self._index_scan_serv_time_ms(query) for query in all_scalar_selects]
 
-        baseline_total_times = []
-        for i, report in enumerate(baseline_reports):
-            if not report:
-                baseline_total_times.append(None)
-                self.log.warning(
-                    f"Baseline scan {i}: no scan report for query {all_scalar_selects[i][:80]}"
-                )
-                continue
-            unit_field = "srvr_avg_ns" if "srvr_avg_ns" in report else "srvr_avg_ms"
-            avg = report.get(unit_field, {})
-            total_time = avg.get("total", 0)
-            baseline_total_times.append(total_time)
-            self.log.info(
-                f"Baseline scan {i} {unit_field}: total={total_time}"
-            )
-
-        self.log.info("=== Phase 2: Adding 200ms delay on port 9102 (GSI scan service) ===")
-        indexer_shells = []
-        for node in index_nodes:
-            shell = RemoteMachineShellConnection(node)
-            iface = self._get_active_network_interface(shell, node)
-            # Add a tc qdisc with netem delay targeted at port 9102
-            # First, add root qdisc with prio bands so we can filter by port
+        self.log.info(f"=== Phase 2: Adding {delay_ms}ms delay on {delay_node.ip} for traffic to port 9101 (GSI scan port) ===")
+        shell = RemoteMachineShellConnection(delay_node)
+        iface = self._get_active_network_interface(shell, delay_node)
+        try:
             self._run_tc_command(
-                shell, node,
+                shell, delay_node,
                 f"tc qdisc add dev {iface} root handle 1: prio priomap 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0"
             )
+            self._run_tc_command(shell, delay_node, f"tc qdisc add dev {iface} parent 1:2 handle 20: netem delay {delay_ms}ms")
             self._run_tc_command(
-                shell, node,
-                f"tc qdisc add dev {iface} parent 1:2 handle 20: netem delay 200ms"
+                shell, delay_node,
+                f"tc filter add dev {iface} parent 1:0 protocol ip u32 match ip dport 9101 0xffff flowid 1:2"
             )
-            # Filter: match traffic on destination or source port 9102
-            self._run_tc_command(
-                shell, node,
-                f"tc filter add dev {iface} parent 1:0 protocol ip u32 "
-                "match ip dport 9102 0xffff flowid 1:2"
-            )
-            self._run_tc_command(
-                shell, node,
-                f"tc filter add dev {iface} parent 1:0 protocol ip u32 "
-                "match ip sport 9102 0xffff flowid 1:2"
-            )
-            self.log.info(f"Added 200ms netem delay on port 9102 on indexer node {node.ip} (interface {iface})")
-            indexer_shells.append((shell, node, iface))
+            self.sleep(5, "Waiting for netem rules to take effect")
 
-        self.sleep(5, "Waiting for netem rules to take effect")
-
-        try:
             self.log.info("=== Phase 3: Running scans under GSI connection delay ===")
             self.log.info("Validating scan reports under GSI delay (concise)")
-            self._run_scans_and_validate(
-                all_scalar_selects , runDetailed=False,
-                index_names=all_scalar_index_names 
-            )
+            self._run_scans_and_validate(all_scalar_selects, runDetailed=False, index_names=all_scalar_index_names)
             self.log.info("Validating scan reports under GSI delay (detailed)")
             stressed_reports = self._run_scans_and_validate(
-                all_scalar_selects , runDetailed=True,
+                all_scalar_selects, runDetailed=True,
                 index_names=all_scalar_index_names,
                 keep_query_alignment=True
             )
-            self.assertTrue(
-                any(stressed_reports),
-                "No scan reports were returned under GSI delay; cannot compare scan timings"
-            )
-            # Both runs are aligned to all_scalar_selects, so index i refers to
-            # the same query in each; compare only the queries that produced a
-            # report in both runs.
+            self.assertTrue(any(stressed_reports), "No scan reports were returned under GSI delay")
+            stressed_serv_times = [self._index_scan_serv_time_ms(query) for query in all_scalar_selects]
+
             compared = 0
-            for i, report in enumerate(stressed_reports):
-                query = all_scalar_selects[i]
-                baseline_total = baseline_total_times[i] if i < len(baseline_total_times) else None
-                if not report or not baseline_total:
-                    self.log.warning(
-                        f"Scan {i}: skipping comparison for query {query[:80]} - "
-                        f"missing scan report (baseline={baseline_total}, "
-                        f"stressed={'present' if report else 'missing'})"
-                    )
-                    continue
-                unit_field = "srvr_avg_ns" if "srvr_avg_ns" in report else "srvr_avg_ms"
-                avg = report.get(unit_field, {})
-                stressed_total = avg.get("total", 0)
-                self.log.info(
-                    f"Scan {i}: stressed {unit_field}: total={stressed_total}, baseline_total={baseline_total}"
-                )
-                if not stressed_total:
-                    self.log.warning(
-                        f"Scan {i}: no stressed timing data for query {query[:80]}; skipping comparison"
-                    )
+            for i, query in enumerate(all_scalar_selects):
+                before, after = baseline_serv_times[i], stressed_serv_times[i]
+                if before is None or after is None:
+                    self.log.warning(f"Scan {i}: no IndexScan servTime (baseline={before}, stressed={after}) "
+                                     f"for query {query[:80]}")
                     continue
                 compared += 1
-                self.assertGreater(
-                    stressed_total, baseline_total,
-                    f"Scan {i}: Expected stressed total ({stressed_total}) > baseline total ({baseline_total}) under GSI delay"
+                self.log.info(f"Scan {i}: IndexScan servTime {before:.1f}ms -> {after:.1f}ms")
+                self.assertGreaterEqual(
+                    after - before, 0.75 * delay_ms,
+                    f"Scan {i}: IndexScan servTime rose by {after - before:.1f}ms under a {delay_ms}ms delay "
+                    f"on port 9101; the delay did not reach the scan"
                 )
             if compared == 0:
-                self.fail(
-                    "No scan produced usable timing data in both the baseline and stressed runs; "
-                    "cannot validate the effect of the injected GSI delay"
+                self.fail("No query reported an IndexScan servTime; cannot check the effect of the GSI delay")
+
+            # A small result is sent before the delay can hold the indexer back, so its report total must stay small
+            small_scans = 0
+            for i, report in enumerate(stressed_reports):
+                if not report:
+                    continue
+                rows = report.get("srvr_total_counts", {}).get("rowsReturn")
+                unit_field = "srvr_avg_ns" if "srvr_avg_ns" in report else "srvr_avg_ms"
+                total_ms = report.get(unit_field, {}).get("total", 0) / (1e6 if unit_field == "srvr_avg_ns" else 1)
+                self.log.info(f"Scan {i}: rowsReturn={rows}, scan report total={total_ms:.1f}ms")
+                if rows is None or rows > 100:
+                    continue
+                small_scans += 1
+                self.assertLess(
+                    total_ms, 0.5 * delay_ms,
+                    f"Scan {i}: scan report total {total_ms:.1f}ms for {rows} rows under a {delay_ms}ms "
+                    f"network delay; the report should time the indexer only"
                 )
-            self.log.info(f"Compared stressed vs baseline scan times for {compared} scans")
+            if small_scans == 0:
+                self.fail("No scan returned 100 rows or fewer; cannot check the scan report timings under the delay")
         finally:
-            self.log.info("=== Cleanup: Removing netem delay on indexer nodes ===")
-            for shell, node, iface in indexer_shells:
-                shell.execute_command(f"tc qdisc del dev {iface} root")
-                self.log.info(f"Removed netem rules on indexer node {node.ip} (interface {iface})")
-                shell.disconnect()
+            self.log.info(f"=== Cleanup: Removing netem delay on {delay_node.ip} ===")
+            shell.execute_command(f"tc qdisc del dev {iface} root")
+            shell.disconnect()
+
+    def _index_scan_serv_time_ms(self, query):
+        """Sum of servTime over the query's IndexScan operators in ms, or None if it has none."""
+        result = self.n1ql_rest.query_tool(query, query_params={"profile": "timings"}, timeout=self.query_timeout)
+        units_ms = {"h": 3600000, "m": 60000, "s": 1000, "ms": 1, "us": 1e-3, "\u00b5s": 1e-3, "\u03bcs": 1e-3, "ns": 1e-6}
+        serv_times = []
+
+        def collect(node):
+            if isinstance(node, dict):
+                serv_time = node.get("#stats", {}).get("servTime") if isinstance(node.get("#stats"), dict) else None
+                if str(node.get("#operator", "")).startswith("IndexScan") and serv_time:
+                    serv_times.append(sum(float(value) * units_ms[unit] for value, unit in
+                                          re.findall(r"([\d.]+)(ns|us|\u00b5s|\u03bcs|ms|s|m|h)", serv_time)))
+                for value in node.values():
+                    collect(value)
+            elif isinstance(node, list):
+                for item in node:
+                    collect(item)
+
+        collect(result.get("profile", {}).get("executionTimings", {}) if isinstance(result, dict) else {})
+        return sum(serv_times) if serv_times else None
+
 
    
     def test_scan_report_with_use_index(self):
@@ -4709,7 +4709,7 @@ class Scan_Report(FileBasedRebalance):
     # Helper Validators
     def validate_srvr_avg(self, srvr_avg: Dict[str, Any], field_name: str, is_vector_scan: bool = False) -> None:
         """Validate srvr_avg_ns or srvr_avg_ms fields"""
-        required_fields = [ "wait", "scan"]
+        required_fields = ["scan"]
 
         for field in required_fields:
             if field not in srvr_avg:
@@ -4724,7 +4724,8 @@ class Scan_Report(FileBasedRebalance):
 
         # Optional fields validation 
         #TODO- remove total and disk_read -once storage team closes their ticket
-        optional_numeric_fields = ["getseqnos", "fetchseqnos","total", "disk_read"]
+        # wait is left out of the report when the scan did not wait for a snapshot
+        optional_numeric_fields = ["wait", "getseqnos", "fetchseqnos","total", "disk_read"]
         for field in optional_numeric_fields:
             if field in srvr_avg and not isinstance(srvr_avg[field], (int, float)):
                 raise ReportValidationError(f"{field_name}.{field} must be numeric")
