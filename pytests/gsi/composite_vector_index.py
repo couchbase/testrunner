@@ -250,6 +250,31 @@ class CompositeVectorIndex(BaseSecondaryIndexingTests):
         else:
             raise Exception(f"Failed to deploy eventing function: {response.status_code}, {response.text}")
 
+    def convert_to_faiss_queries(self, select_query):
+        faiss_query = super().convert_to_faiss_queries(select_query)
+        if not (self.bhive_index and self.dimension == 4096):
+            return faiss_query
+
+        # Loading all the 4096 dim vectors at once needs ~25GB on the executor, so run FAISS in batches
+        # and return a query which fetches only the closest docs
+        batch_size = 2000
+        n1ql_node = self.get_nodes_from_services_map(service_type="n1ql", get_all_nodes=False)
+        vector_field, vector = self.extract_vector_field_and_query_vector(select_query)
+        similarity = re.search(r"\],\s*'(\w+)'", select_query).group(1)
+        from_clause = re.search(r"\bFROM\s+(\S+).*", faiss_query, re.IGNORECASE)
+        doc_ids = self.run_cbq_query(query=f"SELECT RAW META().id {from_clause.group(0)}", server=n1ql_node)['results']
+        closest_docs = []
+        for start in range(0, len(doc_ids), batch_size):
+            batch_query = f"SELECT META().id, {vector_field} FROM {from_clause.group(1)} " \
+                          f"USE KEYS {json.dumps(doc_ids[start:start + batch_size])}"
+            docs = closest_docs + self.run_cbq_query(query=batch_query, server=n1ql_node, verbose=False)['results']
+            faiss_db = self.load_data_into_faiss(vectors=np.array([doc[vector_field] for doc in docs], dtype="float32"),
+                                                 similarity=similarity)
+            closest_docs = [docs[idx] for idx in self.search_ann_in_faiss(query=vector, faiss_db=faiss_db,
+                                                                          limit=self.scan_limit)]
+        return f"SELECT {vector_field} FROM {from_clause.group(1)} " \
+               f"USE KEYS {json.dumps([doc['id'] for doc in closest_docs])}"
+
     def test_composite_vector_sanity(self):
         self.single_distance_function = self.input.param("single_distance_function", False)
         self.restore_couchbase_bucket(backup_filename=self.vector_backup_filename, skip_default_scope=self.skip_default)
@@ -6695,7 +6720,12 @@ class CompositeVectorIndex(BaseSecondaryIndexingTests):
                 self.sleep(20)
                 self.wait_until_indexes_online()
 
+        # Indexer removes a dropped replica in its 60s periodic cleanup, so wait for it
+        end_time = time.time() + 120
         index_metadata = self.index_rest.get_indexer_metadata()['status']
+        while any(index['replicaId'] == 1 for index in index_metadata) and time.time() < end_time:
+            self.sleep(5)
+            index_metadata = self.index_rest.get_indexer_metadata()['status']
         for index in index_metadata:
             self.assertTrue(index['replicaId'] != 1, f"Dropped wrong replica Id for index{index['indexName']}")
 
