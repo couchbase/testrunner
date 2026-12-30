@@ -13,6 +13,7 @@ from concurrent.futures import ThreadPoolExecutor
 from couchbase_helper.documentgenerator import SDKDataLoader
 from couchbase_helper.query_definitions import QueryDefinition
 from couchbase_helper.stats_tools import StatsCommon
+from membase.api.rest_client import RestConnection
 from remote.remote_util import RemoteMachineShellConnection
 
 from .base_gsi import BaseSecondaryIndexingTests
@@ -160,6 +161,16 @@ class EphemeralGSI(BaseSecondaryIndexingTests):
             self.resume_blocked_incoming_network_from_node(kv_node_b, index_node)
             self.sleep(10)
 
+        # The network block leaves two orchestrators in the cluster. A failover sent
+        # before they converge is killed midway, so wait for all nodes to agree on one.
+        for _ in range(24):
+            orchestrators = {RestConnection(node).get_orchestrator() for node in self.servers[:self.nodes_init]}
+            if len(orchestrators) == 1:
+                break
+            self.sleep(5, f"Waiting for a single orchestrator, found {orchestrators}")
+        else:
+            self.fail(f"Cluster did not converge to a single orchestrator: {orchestrators}")
+
         # Checking if indexer continue to process insertion after KV node failover
         failover_task = self.cluster.async_failover(self.servers[:self.nodes_init], failover_nodes=[kv_node_b],
                                                     graceful=self.graceful)
@@ -223,6 +234,14 @@ class EphemeralGSI(BaseSecondaryIndexingTests):
         shell.disconnect()
 
         self.sleep(30, "Waiting for server to be up again after restart")
+        # Indexer serves the old snapshot until it detects the data loss and rolls back to zero
+        for _ in range(24):
+            try:
+                if self.run_cbq_query(query=count_query)['results'][0]['$1'] == 0:
+                    break
+            except Exception as err:
+                self.log.info(f"Index is not ready for scans yet: {err}")
+            self.sleep(5, "Waiting for indexer to roll back to zero")
         select_result = self.run_cbq_query(query=select_query)['results']
         meta_result = self.run_cbq_query(query=select_meta_id_query,
                                          query_context=named_collection_query_context)['results']
@@ -460,16 +479,23 @@ class EphemeralGSI(BaseSecondaryIndexingTests):
                                    collection=collection, output=True, start_seq_num=num_of_docs+1)
         tasks = self.data_ops_javasdk_loader_in_batches(sdk_data_loader=gen_create, batch_size=10000)
         for task in tasks:
-            out = task.result()
-            self.log.info(out)
+            try:
+                out = task.result()
+                self.log.info(out)
+            except Exception as ex:
+                # With noEviction, a full bucket rejects new docs and the load times out
+                if self.eviction_policy != 'noEviction':
+                    raise
+                self.log.info(f"Error loading docs: {ex}. Expected as the bucket is full")
 
         meta_ids_with_eviction_enforced = self.run_cbq_query(query=select_meta_id_query,
                                                              query_context=named_collection_query_context)['results']
         ids_after_threshold = sorted([item['id'] for item in meta_ids_with_eviction_enforced])
 
         if self.eviction_policy == 'noEviction':
-            self.assertEqual(len(meta_ids_with_eviction_enforced), len(meta_ids))
-            self.assertEqual(ids_at_threshold, ids_after_threshold)
+            # A few new docs may still fit in the leftover memory, but no existing doc should be evicted
+            evicted_ids = set(ids_at_threshold) - set(ids_after_threshold)
+            self.assertFalse(evicted_ids, f"{len(evicted_ids)} docs evicted with noEviction policy")
         else:
             self.assertTrue(len(meta_ids_with_eviction_enforced) != len(meta_ids))
             self.assertTrue(ids_after_threshold != ids_at_threshold)

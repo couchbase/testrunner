@@ -1872,7 +1872,9 @@ class SecondaryIndexingRebalanceTests(BaseSecondaryIndexingTests, QueryHelperTes
         self.sleep(30)
         map_before_rebalance, stats_map_before_rebalance = self._return_maps()
         RestConnection(self.master).update_autofailover_settings(True, 30)
-        kv_node = self.get_nodes_from_services_map(service_type="kv", get_all_nodes=True)
+        # self.rest polls the rebalance through servers[0], so it must not be the node that is stopped
+        kv_node = [node for node in self.get_nodes_from_services_map(service_type="kv", get_all_nodes=True)
+                   if node.ip != self.servers[0].ip]
         index_node = self.get_nodes_from_services_map(service_type="index", get_all_nodes=False)
         self.update_master_node()
         remote = RemoteMachineShellConnection(kv_node[1])
@@ -3034,9 +3036,14 @@ class SecondaryIndexingRebalanceTests(BaseSecondaryIndexingTests, QueryHelperTes
         NodeHelper._log.info("Killing erlang on server: {0}".format(server))
         shell = RemoteMachineShellConnection(server)
         os_info = shell.extract_remote_info()
-        shell.kill_erlang(os_info)
-        shell.start_couchbase()
-        shell.disconnect()
+        try:
+            shell.kill_erlang(os_info)
+        except Exception:
+            # Erlang can take longer than the 12s that kill_erlang waits, so wait once more
+            shell.kill_erlang(os_info)
+        finally:
+            shell.start_couchbase()
+            shell.disconnect()
 
     def kill_memcached1(self, server):
         remote_client = RemoteMachineShellConnection(server)

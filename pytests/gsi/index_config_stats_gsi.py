@@ -887,9 +887,10 @@ class SecondaryIndexingStatsConfigTests(BaseSecondaryIndexingTests, QueryHelperT
             remote = RemoteMachineShellConnection(node, verbose=False)
             try:
                 self.log.info(f"{label}Restarting indexer on {node.ip}")
-                remote.stop_indexer()
-                self.sleep(5, f"{label}Waiting for indexer to stop on {node.ip}")
-                remote.start_indexer()
+                # stop_indexer/start_indexer only pause and resume the process.
+                # Kill it so that babysitter starts a new one with the new setting.
+                remote.execute_command("pkill -9 -x indexer")
+                self.sleep(5, f"{label}Waiting for indexer to restart on {node.ip}")
                 if not self._wait_for_indexer_ready(
                         node, timeout=readiness_timeout, label=label):
                     msg = (f"{label}{node.ip}: indexer did not become ready "
@@ -1060,16 +1061,18 @@ class SecondaryIndexingStatsConfigTests(BaseSecondaryIndexingTests, QueryHelperT
                     f"{index_node.ip}: {system_anon_huge_kb} kB"
                 )
 
-                if thp_enabled is None or anon_huge_kb is None:
+                # THP_enabled is None on kernels older than 5.0, which don't
+                # report it. AnonHugePages is still validated there.
+                if anon_huge_kb is None:
                     errors.append(
-                        f"{label} {index_node.ip}: could not read THP_enabled/"
+                        f"{label} {index_node.ip}: could not read "
                         f"AnonHugePages for PID {pid} (process may have exited "
                         f"or /proc files unreadable)"
                     )
                     continue
 
                 if expect_disabled:
-                    if thp_enabled != 0:
+                    if thp_enabled not in (None, 0):
                         errors.append(
                             f"{label} {index_node.ip}: expected THP_enabled=0 "
                             f"(opted out) with platform.disable_thp=true, got "
@@ -1081,7 +1084,7 @@ class SecondaryIndexingStatsConfigTests(BaseSecondaryIndexingTests, QueryHelperT
                             f"with platform.disable_thp=true, got {anon_huge_kb} kB"
                         )
                 else:
-                    if thp_enabled != 1:
+                    if thp_enabled not in (None, 1):
                         errors.append(
                             f"{label} {index_node.ip}: expected THP_enabled=1 "
                             f"(not opted out) with platform.disable_thp=false, "

@@ -617,7 +617,7 @@ class BhiveVectorIndex(BaseSecondaryIndexingTests):
         7. Confirm indexer process is down on each node
         8. Start background flapper threads to keep the indexer process down
         9. Poll backup API endpoint (/api/v1/bucket/{bucket}/backup) on each index node
-           with up to 12 retries at 10-second intervals
+           with up to 12 retries at 1-second intervals
         10. Validate HTTP status codes returned by backup API
         11. Stop flapper threads and clean up
 
@@ -684,7 +684,7 @@ class BhiveVectorIndex(BaseSecondaryIndexingTests):
             self.log.info(f"Creating index on {namespace}")
             self.log.info("Getting query definitions...")
             bhive_def, _, _ = self._get_query_definitions()
-            current_create_queries = self._get_create_queries(bhive_def, None, None, namespace=namespace, defer_build_mix=True)
+            current_create_queries = self._get_create_queries(bhive_def, None, None, namespace=namespace, defer_build_mix=False)
             create_queries.extend(current_create_queries)
         self.sleep(90, "Waiting for docs to be fully indexed in KV")
 
@@ -761,7 +761,8 @@ class BhiveVectorIndex(BaseSecondaryIndexingTests):
                     )
 
                     max_retries = 12
-                    sleep_interval = 10
+                    # Indexer returns 503 only for ~1.5s while it restarts, so poll every second
+                    sleep_interval = 1
                     seen_503 = False
 
                     self.log.info(
@@ -770,11 +771,16 @@ class BhiveVectorIndex(BaseSecondaryIndexingTests):
                     )
 
                     for attempt in range(1, max_retries + 1):
-                        response = requests.get(
-                            backup_url,
-                            auth=(username, password),
-                            timeout=120
-                        )
+                        try:
+                            response = requests.get(
+                                backup_url,
+                                auth=(username, password),
+                                timeout=120
+                            )
+                        except requests.exceptions.ConnectionError:
+                            # Indexer is fully down, its port is not open yet
+                            time.sleep(sleep_interval)
+                            continue
 
                         self.log.info(
                             f"[Attempt {attempt}/{max_retries}] "
