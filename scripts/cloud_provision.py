@@ -656,14 +656,19 @@ def post_provisioner(host, username, ssh_key_path, modify_hosts=False):
         os_info = stdout.read().decode().strip()
         log.info(f"DEBUG: Detected OS on {host}: {os_info}")
 
+        # Oracle Linux's /etc/redhat-release masquerades as RHEL, so use /etc/oracle-release
+        stdin, stdout, stderr = ssh.exec_command("cat /etc/oracle-release 2>/dev/null || true")
+        oracle_info = stdout.read().decode().strip()
+
         # Check for modern distributions that may have stricter SSH defaults
+        is_oel8 = "Oracle Linux Server release 8" in oracle_info or "ol:8" in os_info
         is_rhel9_or_newer = "Red Hat Enterprise Linux release 9" in os_info or "rhel:9" in os_info
         is_rhel10_or_newer = "Red Hat Enterprise Linux release 10" in os_info or "rhel:10" in os_info
         is_debian13_or_newer = "debian" in os_info.lower() and ("13" in os_info or "bookworm" in os_info.lower())
         is_rocky10_or_newer = "rocky" in os_info.lower() and "10" in os_info
-        is_modern_distro = is_rhel10_or_newer or is_debian13_or_newer or is_rocky10_or_newer or is_rhel9_or_newer
+        is_modern_distro = is_rhel10_or_newer or is_debian13_or_newer or is_rocky10_or_newer or is_rhel9_or_newer or is_oel8
 
-        log.info(f"DEBUG: Modern distribution detected: {is_modern_distro} (RHEL10+: {is_rhel10_or_newer}, Debian13+: {is_debian13_or_newer}, Rocky10+: {is_rocky10_or_newer})")
+        log.info(f"DEBUG: Modern distribution detected: {is_modern_distro} (RHEL10+: {is_rhel10_or_newer}, Debian13+: {is_debian13_or_newer}, Rocky10+: {is_rocky10_or_newer}, OEL8: {is_oel8})")
 
         # Check initial SSH configuration and active SSH service
         stdin, stdout, stderr = ssh.exec_command("echo 'INITIAL SSH CONFIG:' && sudo cat /etc/ssh/sshd_config | grep -E '(PermitRootLogin|PasswordAuthentication)' && echo 'SSH SERVICE STATUS:' && sudo systemctl status sshd --no-pager -l | head -10")
