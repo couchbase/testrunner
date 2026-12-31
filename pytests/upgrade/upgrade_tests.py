@@ -281,6 +281,40 @@ class UpgradeTests(NewUpgradeBaseTest):
         self.isRebalanceComplete = False
 
 
+    def _uses_fts_events(self):
+        events = [self.initialize_events, self.before_events,
+                  self.in_between_events, self.after_events]
+        return any("fts" in event for group in events for event in group or [])
+
+    def _set_ce_fts_quota(self, kv_quota=1024, fts_quota=1024):
+        """
+        FTSCallable sets every service quota in one request, which Community
+        Edition rejects because of the Analytics and Eventing keys. FTS is then
+        left at its small default and indexing is throttled to about 1 doc/s.
+        Set the kv and fts quotas one at a time instead. kv goes first, since
+        it has to shrink to make room for fts.
+        """
+        rest = RestConnection(self.master)
+        pools = rest.get_pools_default()
+        ram = pools.get("storageTotals", {}).get("ram", {})
+        # kv cannot go below what the existing buckets already use
+        bucket_mb = -(-int(ram.get("quotaUsedPerNode", 0)) // (1024 * 1024))
+        kv_quota = min(pools["memoryQuota"], max(kv_quota, bucket_mb))
+        reserved = int(rest.get_nodes_self().mcdMemoryReserved)
+        room = reserved - kv_quota - pools.get("indexMemoryQuota", 0)
+        fts_quota = min(fts_quota, room)
+        if fts_quota <= pools.get("ftsMemoryQuota", 0):
+            self.log.warning("No room to raise the FTS quota above {0}MB"
+                             .format(pools.get("ftsMemoryQuota", 0)))
+            return
+        for key, quota in (("memoryQuota", kv_quota),
+                           ("ftsMemoryQuota", fts_quota)):
+            if not rest.set_service_memoryQuota(service=key, memoryQuota=quota):
+                self.fail("Failed to set {0} to {1}MB on {2}"
+                          .format(key, quota, self.master.ip))
+        self.log.info("CE quotas set: kv {0}MB, fts {1}MB"
+                      .format(kv_quota, fts_quota))
+
     def test_upgrade(self):
         # Honour compare_es rather than demanding ES unconditionally. No
         # upgrade conf sets it, so hardcoding True made every upgrade test
@@ -290,6 +324,8 @@ class UpgradeTests(NewUpgradeBaseTest):
         self.fts_obj = FTSCallable(
             nodes=self.servers,
             es_validate=self.input.param("compare_es", False))
+        if self.initial_build_type == "community" and self._uses_fts_events():
+            self._set_ce_fts_quota()
         self.event_threads = []
         self.after_event_threads = []
         try:
